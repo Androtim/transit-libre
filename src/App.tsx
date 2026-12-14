@@ -7,7 +7,11 @@ import { SettingsModal } from './components/SettingsModal';
 import { TransitMap } from './components/TransitMap';
 import { TripPlannerModal } from './components/TripPlannerModal';
 import { PRESET_CITIES } from './data/presets';
-import { fetchOsmTransitInBounds, fetchOsmTransitLines } from './services/osmService';
+import {
+  fetchFullOsmRelation,
+  fetchOsmTransitInBounds,
+  fetchOsmTransitLines
+} from './services/osmService';
 import { getLiveVehicles, getUpcomingDepartures } from './services/scheduleEngine';
 import {
   LatLng,
@@ -30,7 +34,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   showVehicleMarkers: true,
   home: null,
   work: null,
-  favoriteLineIds: ['paris-bus-38', 'paris-metro-1']
+  favoriteLineIds: []
 };
 
 function loadSettings(): UserSettings {
@@ -47,7 +51,7 @@ export function App() {
   const [settings, setSettings] = useState<UserSettings>(loadSettings);
   const [isFullscreenDesktop, setIsFullscreenDesktop] = useState(false);
 
-  const [activeCityId, setActiveCityId] = useState<string>('paris');
+  const [activeCityId, setActiveCityId] = useState<string>(PRESET_CITIES[0].id);
   const [mapCenter, setMapCenter] = useState<LatLng>(PRESET_CITIES[0].center);
   const [mapZoom, setMapZoom] = useState<number>(15);
   const [userGps, setUserGps] = useState<LatLng | null>(null);
@@ -57,7 +61,9 @@ export function App() {
   const [visibleStops, setVisibleStops] = useState<Stop[]>(() =>
     PRESET_CITIES[0].lines.flatMap((l) => l.directions[0].stops)
   );
-  const [sourceLabel, setSourceLabel] = useState<string>('Paris • RATP / IDFM');
+  const [sourceLabel, setSourceLabel] = useState<string>(
+    `${PRESET_CITIES[0].name} • ${PRESET_CITIES[0].network}`
+  );
   const [isLoadingOsm, setIsLoadingOsm] = useState(false);
 
   const [sheetSnap, setSheetSnap] = useState<SheetSnap>('half');
@@ -119,13 +125,13 @@ export function App() {
         { city: PRESET_CITIES[0], dist: Infinity }
       );
 
-      if (osmLines.length >= 2) {
+      if (osmLines.length >= 1) {
         setLines(osmLines);
         setVisibleStops(
           osmStops.length > 0 ? osmStops : osmLines.flatMap((l) => l.directions[0].stops)
         );
         setSourceLabel(`Zone affichée • ${osmLines.length} lignes, ${osmStops.length} arrêts`);
-      } else if (nearestPreset.dist <= 18000) {
+      } else if (nearestPreset.dist <= 8000) {
         setLines(nearestPreset.city.lines);
         setVisibleStops(
           osmStops.length > 0
@@ -134,15 +140,15 @@ export function App() {
         );
         setActiveCityId(nearestPreset.city.id);
         setSourceLabel(`${nearestPreset.city.name} • ${nearestPreset.city.network}`);
-      } else if (osmLines.length > 0) {
-        setLines(osmLines);
-        setVisibleStops(osmStops);
-        setSourceLabel(`Zone affichée • ${osmLines.length} lignes`);
       } else if (fallbackCityId) {
         const preset = PRESET_CITIES.find((c) => c.id === fallbackCityId) ?? PRESET_CITIES[0];
         setLines(preset.lines);
         setVisibleStops(preset.lines.flatMap((l) => l.directions[0].stops));
         setSourceLabel(`${preset.name} • ${preset.network}`);
+      } else {
+        setLines([]);
+        setVisibleStops(osmStops);
+        setSourceLabel('Aucun bus détecté dans cette zone');
       }
     },
     []
@@ -176,12 +182,12 @@ export function App() {
           loadHybridLines(coords);
         },
         () => {
-          loadHybridLines(PRESET_CITIES[0].center, 'paris');
+          loadHybridLines(PRESET_CITIES[0].center, PRESET_CITIES[0].id);
         },
         { enableHighAccuracy: false, timeout: 4500, maximumAge: 60000 }
       );
     } else {
-      loadHybridLines(PRESET_CITIES[0].center, 'paris');
+      loadHybridLines(PRESET_CITIES[0].center, PRESET_CITIES[0].id);
     }
   }, []);
 
@@ -336,6 +342,29 @@ export function App() {
     const nearest = findNearestStop(line.directions[dirIdx].stops, mapCenter);
     setSelectedStopIndex(nearest?.index ?? 0);
     setSelectedLineId(line.id);
+
+    const needsFull0 = Boolean(line.directions[0].osmRelationId && !line.directions[0].isFullLoaded);
+    const needsFull1 = Boolean(line.directions[1].osmRelationId && !line.directions[1].isFullLoaded);
+    if (needsFull0 || needsFull1) {
+      Promise.all([
+        needsFull0 && line.directions[0].osmRelationId
+          ? fetchFullOsmRelation(line.directions[0].osmRelationId, line.mode, line.shortName)
+          : Promise.resolve(null),
+        needsFull1 && line.directions[1].osmRelationId
+          ? fetchFullOsmRelation(line.directions[1].osmRelationId, line.mode, line.shortName)
+          : Promise.resolve(null)
+      ]).then(([d0, d1]) => {
+        if (!d0 && !d1) return;
+        setLines((prev) =>
+          prev.map((item) => {
+            if (item.id !== line.id) return item;
+            const updatedDir0 = d0 ?? item.directions[0];
+            const updatedDir1 = d1 ?? item.directions[1];
+            return { ...item, directions: [updatedDir0, updatedDir1] };
+          })
+        );
+      });
+    }
   };
 
   const handleStartGoFromLine = () => {

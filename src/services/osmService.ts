@@ -9,11 +9,7 @@ import {
 } from '../types/transit';
 import { haversineDistance } from '../utils/geo';
 
-const OVERPASS_ENDPOINTS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
-];
+const OSM_API_BASE = 'https://api.openstreetmap.org/api/0.6';
 
 const VIBRANT_PALETTE = [
   '#0072CE',
@@ -30,8 +26,9 @@ const VIBRANT_PALETTE = [
 
 const CACHE_TTL_MS = 20 * 60 * 1000;
 const memoryCache = new Map<string, { timestamp: number; lines: TransitLine[]; stops: Stop[] }>();
+const fullRelationCache = new Map<number, LineDirection>();
 
-interface OverpassNode {
+interface OsmNode {
   type: 'node';
   id: number;
   lat: number;
@@ -39,29 +36,27 @@ interface OverpassNode {
   tags?: Record<string, string>;
 }
 
-interface OverpassWay {
+interface OsmWay {
   type: 'way';
   id: number;
-  geometry?: Array<{ lat: number; lon: number }>;
+  nodes?: number[];
+  tags?: Record<string, string>;
 }
 
-interface OverpassRelationMember {
+interface OsmRelationMember {
   type: 'node' | 'way' | 'relation';
   ref: number;
   role: string;
-  lat?: number;
-  lon?: number;
-  geometry?: Array<{ lat: number; lon: number }>;
 }
 
-interface OverpassRelation {
+interface OsmRelation {
   type: 'relation';
   id: number;
   tags?: Record<string, string>;
-  members?: OverpassRelationMember[];
+  members?: OsmRelationMember[];
 }
 
-type OverpassElement = OverpassNode | OverpassWay | OverpassRelation;
+type OsmElement = OsmNode | OsmWay | OsmRelation;
 
 function hashString(input: string): number {
   let hash = 0;
@@ -97,65 +92,87 @@ function normalizeColor(rawColor: string | undefined, seed: string): string {
   return VIBRANT_PALETTE[hashString(seed) % VIBRANT_PALETTE.length];
 }
 
-function buildDirectionFromRelation(
-  rel: OverpassRelation,
-  nodeMap: Map<number, OverpassNode>,
+function isTransitStopNode(node: OsmNode): boolean {
+  const tags = node.tags;
+  if (!tags?.name) return false;
+  return (
+    tags.highway === 'bus_stop' ||
+    tags.public_transport === 'platform' ||
+    tags.public_transport === 'stop_position' ||
+    tags.railway === 'tram_stop' ||
+    tags.railway === 'station' ||
+    tags.railway === 'halt' ||
+    tags.station === 'subway'
+  );
+}
+
+function buildDirectionFromOsmRelation(
+  rel: OsmRelation,
+  nodeMap: Map<number, OsmNode>,
+  wayMap: Map<number, OsmWay>,
   mode: TransportMode,
-  shortName: string
+  shortName: string,
+  isFullLoaded: boolean
 ): LineDirection | null {
   const tags = rel.tags ?? {};
   const members = rel.members ?? [];
 
   const stops: Stop[] = [];
-  const seenStopKeys = new Set<string>();
   const polyline: LatLng[] = [];
 
   for (const m of members) {
     if (m.type === 'node') {
       const node = nodeMap.get(m.ref);
-      const lat = m.lat ?? node?.lat;
-      const lon = m.lon ?? node?.lon;
-      if (lat !== undefined && lon !== undefined) {
-        const isStopRole =
-          m.role === '' ||
-          m.role.includes('stop') ||
-          m.role.includes('platform') ||
-          Boolean(node?.tags?.name);
-        if (isStopRole) {
-          const fallbackName =
-            stops.length === 0 && tags.from
-              ? tags.from
-              : `Arrêt ${shortName} #${stops.length + 1}`;
-          const name = node?.tags?.name || fallbackName;
-          const dedupeKey = `${name}-${lat.toFixed(4)}-${lon.toFixed(4)}`;
-          if (!seenStopKeys.has(dedupeKey)) {
-            seenStopKeys.add(dedupeKey);
-            stops.push({
-              id: `osm-n-${m.ref}`,
-              name,
-              lat,
-              lng: lon,
-              code: node?.tags?.ref
-            });
-          }
+      if (!node) continue;
+      const isStopRole =
+        m.role === '' ||
+        m.role.includes('stop') ||
+        m.role.includes('platform') ||
+        Boolean(node.tags?.name);
+
+      if (isStopRole && node.tags?.name) {
+        const name = node.tags.name;
+        const lastStop = stops[stops.length - 1];
+        // Deduplicate PTv2 consecutive stop_position + platform for same stop
+        if (lastStop && lastStop.name.toLowerCase() === name.toLowerCase()) {
+          continue;
         }
+        stops.push({
+          id: `osm-n-${node.id}`,
+          name,
+          lat: node.lat,
+          lng: node.lon,
+          code: node.tags?.ref
+        });
       }
-    } else if (m.type === 'way' && m.geometry && m.geometry.length > 0) {
-      for (const pt of m.geometry) {
+    } else if (m.type === 'way') {
+      const way = wayMap.get(m.ref);
+      if (!way?.nodes) continue;
+      for (const nid of way.nodes) {
+        const n = nodeMap.get(nid);
+        if (!n) continue;
         const prev = polyline[polyline.length - 1];
         if (
           !prev ||
-          Math.abs(prev.lat - pt.lat) > 0.00002 ||
-          Math.abs(prev.lng - pt.lon) > 0.00002
+          Math.abs(prev.lat - n.lat) > 0.00002 ||
+          Math.abs(prev.lng - n.lon) > 0.00002
         ) {
-          polyline.push({ lat: pt.lat, lng: pt.lon });
+          polyline.push({ lat: n.lat, lng: n.lon });
         }
       }
     }
   }
 
-  if (stops.length < 2) {
-    return null;
+  // Keep relations that cross the viewport via ways even if no stop node fell inside the tight bbox
+  if (stops.length === 0) {
+    if (polyline.length === 0) return null;
+    const mid = polyline[Math.floor(polyline.length / 2)];
+    stops.push({
+      id: `osm-mid-${rel.id}`,
+      name: tags.from || tags.name || `Ligne ${shortName}`,
+      lat: mid.lat,
+      lng: mid.lng
+    });
   }
 
   const finalPolyline =
@@ -174,7 +191,9 @@ function buildDirectionFromRelation(
     frequencyPeakMin: freqPeak,
     frequencyOffPeakMin: freqOffPeak,
     firstDepartureHour: 5,
-    lastDepartureHour: mode === 'metro' ? 25 : 24
+    lastDepartureHour: mode === 'metro' ? 25 : 24,
+    osmRelationId: rel.id,
+    isFullLoaded
   };
 }
 
@@ -232,35 +251,50 @@ function clusterStopsIntoLocalLines(stops: Stop[], center: LatLng): TransitLine[
   return lines;
 }
 
-function clampBounds(bounds: MapBounds, center: LatLng): MapBounds {
-  const maxHalfLat = 0.035;
-  const maxHalfLng = 0.045;
-  return {
-    south: Math.max(bounds.south, center.lat - maxHalfLat),
-    north: Math.min(bounds.north, center.lat + maxHalfLat),
-    west: Math.max(bounds.west, center.lng - maxHalfLng),
-    east: Math.min(bounds.east, center.lng + maxHalfLng)
-  };
+async function fetchMapJsonBbox(
+  center: LatLng,
+  halfLat: number,
+  halfLng: number,
+  signal?: AbortSignal
+): Promise<{ status: number; elements: OsmElement[] }> {
+  const w = (center.lng - halfLng).toFixed(5);
+  const s = (center.lat - halfLat).toFixed(5);
+  const e = (center.lng + halfLng).toFixed(5);
+  const n = (center.lat + halfLat).toFixed(5);
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timeoutId = setTimeout(() => controller.abort(), 11000);
+
+  try {
+    const res = await fetch(`${OSM_API_BASE}/map.json?bbox=${w},${s},${e},${n}`, {
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onExternalAbort);
+    if (!res.ok) return { status: res.status, elements: [] };
+    const json = (await res.json()) as { elements?: OsmElement[] };
+    return { status: res.status, elements: Array.isArray(json.elements) ? json.elements : [] };
+  } catch {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onExternalAbort);
+    return { status: 0, elements: [] };
+  }
 }
 
 export async function fetchOsmTransitInBounds(
-  bounds: MapBounds,
+  _bounds: MapBounds,
   center: LatLng,
   signal?: AbortSignal
 ): Promise<{ lines: TransitLine[]; stops: Stop[] }> {
-  const clamped = clampBounds(bounds, center);
-  const s = clamped.south.toFixed(3);
-  const w = clamped.west.toFixed(3);
-  const n = clamped.north.toFixed(3);
-  const e = clamped.east.toFixed(3);
-
-  const cacheKey = `${clamped.south.toFixed(2)}:${clamped.west.toFixed(2)}:${clamped.north.toFixed(2)}:${clamped.east.toFixed(2)}`;
+  const cacheKey = `${center.lat.toFixed(3)}:${center.lng.toFixed(3)}`;
   const cached = memoryCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
     return { lines: cached.lines, stops: cached.stops };
   }
 
-  const localKey = `transit_osm_bbox_${cacheKey}`;
+  const localKey = `transit_osm06_${cacheKey}`;
   try {
     const rawLocal = localStorage.getItem(localKey);
     if (rawLocal) {
@@ -278,77 +312,45 @@ export async function fetchOsmTransitInBounds(
     // Ignore storage read errors
   }
 
-  const query = `
-[out:json][timeout:12];
-(
-  node["highway"="bus_stop"](${s},${w},${n},${e});
-  node["public_transport"~"^(platform|stop_position)$"](${s},${w},${n},${e});
-  node["railway"~"^(tram_stop|station|halt)$"](${s},${w},${n},${e});
-)->.stops;
-.stops out body;
-rel(bn.stops)["type"="route"]["route"~"^(bus|tram|subway|light_rail|trolleybus|train|coach)$"];
-out body geom;
-`.trim();
-
-  let elements: OverpassElement[] = [];
-
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    if (signal?.aborted) return { lines: [], stops: [] };
-
-    const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    signal?.addEventListener('abort', onExternalAbort, { once: true });
-    const timeoutId = setTimeout(() => controller.abort(), 11000);
-
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-        body: `data=${encodeURIComponent(query)}`,
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
-      signal?.removeEventListener('abort', onExternalAbort);
-      if (!res.ok) continue;
-      const json = (await res.json()) as { elements?: OverpassElement[] };
-      if (Array.isArray(json.elements) && json.elements.length > 0) {
-        elements = json.elements;
-        break;
-      }
-    } catch {
-      clearTimeout(timeoutId);
-      signal?.removeEventListener('abort', onExternalAbort);
-      if (signal?.aborted) return { lines: [], stops: [] };
-    }
+  let { status, elements } = await fetchMapJsonBbox(center, 0.0028, 0.0038, signal);
+  if (status === 400 && !signal?.aborted) {
+    // Area too dense (>50k nodes): retry with tighter bbox
+    ({ elements } = await fetchMapJsonBbox(center, 0.0016, 0.0022, signal));
   }
 
-  if (elements.length === 0) {
+  if (elements.length === 0 || signal?.aborted) {
     return { lines: [], stops: [] };
   }
 
-  const nodeMap = new Map<number, OverpassNode>();
-  const relations: OverpassRelation[] = [];
+  const nodeMap = new Map<number, OsmNode>();
+  const wayMap = new Map<number, OsmWay>();
+  const relations: OsmRelation[] = [];
   const stops: Stop[] = [];
   const seenStopDedup = new Set<string>();
 
   for (const el of elements) {
     if (el.type === 'node') {
       nodeMap.set(el.id, el);
-      const name = el.tags?.name;
-      if (name) {
-        const key = `${name.toLowerCase()}-${el.lat.toFixed(3)}-${el.lon.toFixed(3)}`;
+      if (isTransitStopNode(el) && el.tags?.name) {
+        const key = `${el.tags.name.toLowerCase()}-${el.lat.toFixed(3)}-${el.lon.toFixed(3)}`;
         if (!seenStopDedup.has(key) && stops.length < 150) {
           seenStopDedup.add(key);
           stops.push({
             id: `osm-stop-${el.id}`,
-            name,
+            name: el.tags.name,
             lat: el.lat,
             lng: el.lon,
-            code: el.tags?.ref
+            code: el.tags.ref
           });
         }
       }
-    } else if (el.type === 'relation') {
+    } else if (el.type === 'way') {
+      wayMap.set(el.id, el);
+    } else if (
+      el.type === 'relation' &&
+      el.tags?.type === 'route' &&
+      /^(bus|tram|subway|light_rail|trolleybus|train|coach)$/.test(el.tags?.route ?? '')
+    ) {
       relations.push(el);
     }
   }
@@ -370,7 +372,7 @@ out body geom;
     const shortName = tags.ref || tags.name;
     if (!shortName) continue;
     const mode = mapOsmMode(tags.route);
-    const dir = buildDirectionFromRelation(rel, nodeMap, mode, shortName);
+    const dir = buildDirectionFromOsmRelation(rel, nodeMap, wayMap, mode, shortName, false);
     if (!dir) continue;
 
     const key = `${mode}-${shortName}`;
@@ -435,13 +437,63 @@ out body geom;
   return result;
 }
 
+export async function fetchFullOsmRelation(
+  relationId: number,
+  mode: TransportMode,
+  shortName: string
+): Promise<LineDirection | null> {
+  const cached = fullRelationCache.get(relationId);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`${OSM_API_BASE}/relation/${relationId}/full.json`, {
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+    if (!res.ok) return null;
+    const json = (await res.json()) as { elements?: OsmElement[] };
+    const elements = json.elements ?? [];
+    if (elements.length === 0) return null;
+
+    const nodeMap = new Map<number, OsmNode>();
+    const wayMap = new Map<number, OsmWay>();
+    let targetRel: OsmRelation | null = null;
+
+    for (const el of elements) {
+      if (el.type === 'node') nodeMap.set(el.id, el);
+      else if (el.type === 'way') wayMap.set(el.id, el);
+      else if (el.type === 'relation' && el.id === relationId) targetRel = el;
+    }
+
+    if (!targetRel) return null;
+    const dir = buildDirectionFromOsmRelation(
+      targetRel,
+      nodeMap,
+      wayMap,
+      mode,
+      shortName,
+      true
+    );
+    if (dir) {
+      fullRelationCache.set(relationId, dir);
+    }
+    return dir;
+  } catch {
+    clearTimeout(timeoutId);
+    return null;
+  }
+}
+
 export async function fetchOsmTransitLines(
   center: LatLng,
   radiusMeters: number,
   signal?: AbortSignal
 ): Promise<{ lines: TransitLine[]; stops: Stop[]; stopCount: number }> {
   const latDelta = radiusMeters / 111320;
-  const lngDelta = radiusMeters / (111320 * Math.max(0.25, Math.cos((center.lat * Math.PI) / 180)));
+  const lngDelta =
+    radiusMeters / (111320 * Math.max(0.25, Math.cos((center.lat * Math.PI) / 180)));
   const bounds: MapBounds = {
     south: center.lat - latDelta,
     north: center.lat + latDelta,

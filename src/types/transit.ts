@@ -29,6 +29,8 @@ export interface LineDirection {
   frequencyOffPeakMin: number;
   firstDepartureHour: number;
   lastDepartureHour: number;
+  osmRelationId?: number;
+  isFullLoaded?: boolean;
 }
 
 export interface ServiceAlert {

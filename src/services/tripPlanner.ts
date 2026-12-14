@@ -7,7 +7,7 @@ import {
   UserSettings
 } from '../types/transit';
 import { haversineDistance } from '../utils/geo';
-import { fetchOsmTransitLines, fetchOsrmRoute } from './osmService';
+import { fetchFullOsmRelation, fetchOsmTransitLines, fetchOsrmRoute } from './osmService';
 import { getUpcomingDepartures } from './scheduleEngine';
 
 interface StopCandidate {
@@ -104,40 +104,55 @@ export async function planTripsAsync(
   const walkSpeed = Math.max(50, settings.walkSpeedMpm);
   const directMeters = haversineDistance(origin, dest);
 
-  // Merge destination OSM lines if needed so cross-city searches have real stops
-  let allLines = baseLines;
-  const destNearStopsCount = findNearbyStopCandidates(dest, baseLines, 1200).length;
-  const originNearStopsCount = findNearbyStopCandidates(origin, baseLines, 1200).length;
-
-  const extraFetches: Array<Promise<{ lines: TransitLine[] }>> = [];
-  if (destNearStopsCount < 2) {
-    extraFetches.push(fetchOsmTransitLines(dest, 1100));
-  }
-  if (originNearStopsCount < 2) {
-    extraFetches.push(fetchOsmTransitLines(origin, 1100));
-  }
-
-  const osrmBikePromise =
-    directMeters <= 20000 ? fetchOsrmRoute(origin, dest, 'bike') : Promise.resolve(null);
-  const osrmWalkPromise =
-    directMeters <= 10000 ? fetchOsrmRoute(origin, dest, 'foot') : Promise.resolve(null);
-
-  const [fetchedSets, bikeOsrm, walkOsrm] = await Promise.all([
-    Promise.all(extraFetches),
-    osrmBikePromise,
-    osrmWalkPromise
+  // Always fetch live OSM 0.6 lines at origin & dest so cross-city trips find shared lines
+  const [originOsm, destOsm, bikeOsrm, walkOsrm] = await Promise.all([
+    fetchOsmTransitLines(origin, 1000),
+    fetchOsmTransitLines(dest, 1000),
+    directMeters <= 20000 ? fetchOsrmRoute(origin, dest, 'bike') : Promise.resolve(null),
+    directMeters <= 10000 ? fetchOsrmRoute(origin, dest, 'foot') : Promise.resolve(null)
   ]);
 
-  if (fetchedSets.length > 0) {
-    const mergedMap = new Map<string, TransitLine>();
-    for (const l of baseLines) mergedMap.set(l.id, l);
-    for (const set of fetchedSets) {
-      for (const l of set.lines) {
-        if (!mergedMap.has(l.id)) mergedMap.set(l.id, l);
-      }
-    }
-    allLines = Array.from(mergedMap.values());
+  const mergedMap = new Map<string, TransitLine>();
+  for (const l of baseLines) mergedMap.set(l.id, l);
+  for (const l of originOsm.lines) mergedMap.set(l.id, l);
+  for (const l of destOsm.lines) {
+    if (!mergedMap.has(l.id)) mergedMap.set(l.id, l);
   }
+
+  // Enrich up to 4 shared lines (present near both origin & dest) with full terminus-to-terminus stops
+  const originLineIds = new Set(originOsm.lines.map((l) => l.id));
+  const sharedIds = destOsm.lines
+    .filter((l) => originLineIds.has(l.id))
+    .map((l) => l.id)
+    .slice(0, 4);
+
+  const enrichTargets =
+    sharedIds.length > 0
+      ? sharedIds
+      : originOsm.lines.slice(0, 2).map((l) => l.id);
+
+  await Promise.all(
+    enrichTargets.map(async (id) => {
+      const line = mergedMap.get(id);
+      if (!line) return;
+      const [d0, d1] = await Promise.all([
+        line.directions[0].osmRelationId && !line.directions[0].isFullLoaded
+          ? fetchFullOsmRelation(line.directions[0].osmRelationId, line.mode, line.shortName)
+          : Promise.resolve(null),
+        line.directions[1].osmRelationId && !line.directions[1].isFullLoaded
+          ? fetchFullOsmRelation(line.directions[1].osmRelationId, line.mode, line.shortName)
+          : Promise.resolve(null)
+      ]);
+      if (d0 || d1) {
+        mergedMap.set(id, {
+          ...line,
+          directions: [d0 ?? line.directions[0], d1 ?? line.directions[1]]
+        });
+      }
+    })
+  );
+
+  const allLines = Array.from(mergedMap.values());
 
   const transitItineraries: TripItinerary[] = [];
 
@@ -461,10 +476,10 @@ export async function planTripsAsync(
 
   const finalResults: TripItinerary[] = [...uniqueTransit];
 
-  // 4. Bike alternative
+  // 4. Bike alternative (use realistic 15 km/h = 250 m/min urban bike speed)
   if (directMeters <= 20000) {
     const bikeDist = bikeOsrm?.distanceMeters ?? Math.round(directMeters * 1.15);
-    const bikeMin = bikeOsrm?.durationMin ?? Math.max(2, Math.round(bikeDist / 240));
+    const bikeMin = Math.max(2, Math.round(bikeDist / 250));
     finalResults.push({
       id: 'bike-only',
       badgeLabel: 'À vélo',
@@ -486,10 +501,10 @@ export async function planTripsAsync(
     });
   }
 
-  // 5. Walk alternative
+  // 5. Walk alternative (use user's walking speed instead of OSRM car-speed duration)
   if (directMeters <= 10000 || finalResults.length === 0) {
     const walkDist = walkOsrm?.distanceMeters ?? Math.round(directMeters * 1.15);
-    const walkMin = walkOsrm?.durationMin ?? Math.max(1, Math.round(walkDist / walkSpeed));
+    const walkMin = Math.max(1, Math.round(walkDist / walkSpeed));
     finalResults.push({
       id: 'walk-only',
       badgeLabel: 'À pied',

@@ -69,6 +69,96 @@ function makeLine(params: {
   };
 }
 
+const AIX_LINES: TransitLine[] = [
+  makeLine({
+    id: 'aix-a',
+    shortName: 'A',
+    longName: 'Aixpress : Saint-Mitre ↔ Krypton',
+    mode: 'bus',
+    color: '#D52B1E',
+    operator: 'Aix-en-Bus',
+    frequencyPeakMin: 5,
+    frequencyOffPeakMin: 8,
+    stops: [
+      { name: 'Saint-Mitre', lat: 43.5245, lng: 5.4148 },
+      { name: 'Jas de Bouffan', lat: 43.5278, lng: 5.4246 },
+      { name: 'Rotonde Bonaparte', lat: 43.5263, lng: 5.4454 },
+      { name: 'Gare Routière', lat: 43.5226, lng: 5.4445 },
+      { name: 'Mouret', lat: 43.5204, lng: 5.4488 },
+      { name: 'Schuman / Facultés', lat: 43.5162, lng: 5.4494 },
+      { name: 'Krypton P+R', lat: 43.5112, lng: 5.4461 }
+    ]
+  }),
+  makeLine({
+    id: 'aix-4',
+    shortName: '4',
+    longName: 'Val Saint-André ↔ Pôle d’Activités',
+    mode: 'bus',
+    color: '#0095DB',
+    operator: 'Aix-en-Bus',
+    frequencyPeakMin: 10,
+    frequencyOffPeakMin: 15,
+    stops: [
+      { name: 'Val Saint-André', lat: 43.5174, lng: 5.4694 },
+      { name: 'Malacrida', lat: 43.5218, lng: 5.4612 },
+      { name: 'Rotonde Narvik', lat: 43.5261, lng: 5.4456 },
+      { name: 'Gare SNCF', lat: 43.5228, lng: 5.4453 },
+      { name: 'Pont de l’Arc', lat: 43.5094, lng: 5.4375 },
+      { name: 'Pôle d’Activités', lat: 43.4852, lng: 5.3834 }
+    ]
+  }),
+  makeLine({
+    id: 'aix-5',
+    shortName: '5',
+    longName: 'Hôpital ↔ Les Hauts de Brunet',
+    mode: 'bus',
+    color: '#00814F',
+    operator: 'Aix-en-Bus',
+    frequencyPeakMin: 10,
+    frequencyOffPeakMin: 15,
+    stops: [
+      { name: 'Centre Hospitalier', lat: 43.5349, lng: 5.4441 },
+      { name: 'Pasteur', lat: 43.5316, lng: 5.4468 },
+      { name: 'Rotonde Poste', lat: 43.5264, lng: 5.4466 },
+      { name: 'Brossolette', lat: 43.5245, lng: 5.4519 },
+      { name: 'Les Hauts de Brunet', lat: 43.5326, lng: 5.4682 }
+    ]
+  }),
+  makeLine({
+    id: 'aix-6',
+    shortName: '6',
+    longName: 'Margueride ↔ Val de l’Arc',
+    mode: 'bus',
+    color: '#8D3892',
+    operator: 'Aix-en-Bus',
+    frequencyPeakMin: 12,
+    frequencyOffPeakMin: 15,
+    stops: [
+      { name: 'Margueride', lat: 43.5378, lng: 5.4242 },
+      { name: 'Belges', lat: 43.5284, lng: 5.4418 },
+      { name: 'La Rotonde', lat: 43.5263, lng: 5.4454 },
+      { name: 'Roi René', lat: 43.5241, lng: 5.4525 },
+      { name: 'Val de l’Arc', lat: 43.5144, lng: 5.4622 }
+    ]
+  }),
+  makeLine({
+    id: 'aix-50',
+    shortName: '50',
+    longName: 'Aix-en-Provence ↔ Marseille Saint-Charles',
+    mode: 'bus',
+    color: '#1F5AA6',
+    operator: 'La Métropole Mobilité - LeCar',
+    frequencyPeakMin: 5,
+    frequencyOffPeakMin: 10,
+    stops: [
+      { name: 'Aix Gare Routière', lat: 43.5226, lng: 5.4445 },
+      { name: 'Sous-Préfecture', lat: 43.5218, lng: 5.4469 },
+      { name: 'Krypton', lat: 43.5112, lng: 5.4461 },
+      { name: 'Marseille Saint-Charles', lat: 43.3027, lng: 5.3804 }
+    ]
+  })
+];
+
 const PARIS_LINES: TransitLine[] = [
   makeLine({
     id: 'paris-bus-27',
@@ -587,6 +677,13 @@ const MONTREAL_LINES: TransitLine[] = [
 ];
 
 export const PRESET_CITIES: PresetCity[] = [
+  {
+    id: 'aix',
+    name: 'Aix-en-Provence',
+    network: 'Aix-en-Bus / La Métropole Mobilité',
+    center: { lat: 43.5263, lng: 5.4454 },
+    lines: AIX_LINES
+  },
   {
     id: 'paris',
     name: 'Paris',
