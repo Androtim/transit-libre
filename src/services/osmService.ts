@@ -2,6 +2,7 @@ import {
   GeocodeResult,
   LatLng,
   LineDirection,
+  MapBounds,
   Stop,
   TransitLine,
   TransportMode
@@ -10,7 +11,8 @@ import { haversineDistance } from '../utils/geo';
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter'
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
 ];
 
 const VIBRANT_PALETTE = [
@@ -26,8 +28,8 @@ const VIBRANT_PALETTE = [
   '#C95100'
 ];
 
-const CACHE_TTL_MS = 30 * 60 * 1000;
-const memoryCache = new Map<string, { timestamp: number; lines: TransitLine[]; stopCount: number }>();
+const CACHE_TTL_MS = 20 * 60 * 1000;
+const memoryCache = new Map<string, { timestamp: number; lines: TransitLine[]; stops: Stop[] }>();
 
 interface OverpassNode {
   type: 'node';
@@ -105,7 +107,7 @@ function buildDirectionFromRelation(
   const members = rel.members ?? [];
 
   const stops: Stop[] = [];
-  const seenStopNames = new Set<string>();
+  const seenStopKeys = new Set<string>();
   const polyline: LatLng[] = [];
 
   for (const m of members) {
@@ -120,10 +122,14 @@ function buildDirectionFromRelation(
           m.role.includes('platform') ||
           Boolean(node?.tags?.name);
         if (isStopRole) {
-          const name = node?.tags?.name || `Arrêt ${stops.length + 1}`;
+          const fallbackName =
+            stops.length === 0 && tags.from
+              ? tags.from
+              : `Arrêt ${shortName} #${stops.length + 1}`;
+          const name = node?.tags?.name || fallbackName;
           const dedupeKey = `${name}-${lat.toFixed(4)}-${lon.toFixed(4)}`;
-          if (!seenStopNames.has(dedupeKey)) {
-            seenStopNames.add(dedupeKey);
+          if (!seenStopKeys.has(dedupeKey)) {
+            seenStopKeys.add(dedupeKey);
             stops.push({
               id: `osm-n-${m.ref}`,
               name,
@@ -137,7 +143,11 @@ function buildDirectionFromRelation(
     } else if (m.type === 'way' && m.geometry && m.geometry.length > 0) {
       for (const pt of m.geometry) {
         const prev = polyline[polyline.length - 1];
-        if (!prev || Math.abs(prev.lat - pt.lat) > 0.00002 || Math.abs(prev.lng - pt.lon) > 0.00002) {
+        if (
+          !prev ||
+          Math.abs(prev.lat - pt.lat) > 0.00002 ||
+          Math.abs(prev.lng - pt.lon) > 0.00002
+        ) {
           polyline.push({ lat: pt.lat, lng: pt.lon });
         }
       }
@@ -168,50 +178,37 @@ function buildDirectionFromRelation(
   };
 }
 
-function clusterStopsIntoLocalLines(
-  stops: OverpassNode[],
-  center: LatLng
-): TransitLine[] {
-  const namedStops = stops.filter((s) => Boolean(s.tags?.name));
-  if (namedStops.length < 2) return [];
+function clusterStopsIntoLocalLines(stops: Stop[], center: LatLng): TransitLine[] {
+  if (stops.length < 2) return [];
 
-  const sorted = [...namedStops].sort(
-    (a, b) =>
-      haversineDistance(center, { lat: a.lat, lng: a.lon }) -
-      haversineDistance(center, { lat: b.lat, lng: b.lon })
+  const sorted = [...stops].sort(
+    (a, b) => haversineDistance(center, a) - haversineDistance(center, b)
   );
 
-  const chunkCount = Math.min(4, Math.max(1, Math.floor(sorted.length / 4)));
+  const chunkCount = Math.min(6, Math.max(1, Math.floor(sorted.length / 4)));
   const lines: TransitLine[] = [];
 
   for (let i = 0; i < chunkCount; i++) {
     const chunk = sorted.slice(i * 5, i * 5 + 6);
     if (chunk.length < 2) break;
 
-    const lineStops: Stop[] = chunk.map((n) => ({
-      id: `osm-stop-${n.id}`,
-      name: n.tags?.name || 'Arrêt local',
-      lat: n.lat,
-      lng: n.lon
-    }));
-
-    const revStops = [...lineStops].reverse();
+    const revStops = [...chunk].reverse();
     const shortName = `${i + 1}`;
     const color = VIBRANT_PALETTE[i % VIBRANT_PALETTE.length];
 
     lines.push({
       id: `osm-local-${i}`,
       shortName,
-      longName: `${lineStops[0].name} ↔ ${lineStops[lineStops.length - 1].name}`,
+      longName: `${chunk[0].name} ↔ ${chunk[chunk.length - 1].name}`,
       mode: 'bus',
       color,
       operator: 'Réseau local',
       directions: [
         {
           id: `osm-local-${i}-d0`,
-          headsign: lineStops[lineStops.length - 1].name,
-          stops: lineStops,
-          polyline: lineStops.map((s) => ({ lat: s.lat, lng: s.lng })),
+          headsign: chunk[chunk.length - 1].name,
+          stops: chunk,
+          polyline: chunk.map((s) => ({ lat: s.lat, lng: s.lng })),
           frequencyPeakMin: 10,
           frequencyOffPeakMin: 15,
           firstDepartureHour: 6,
@@ -235,53 +232,74 @@ function clusterStopsIntoLocalLines(
   return lines;
 }
 
-export async function fetchOsmTransitLines(
+function clampBounds(bounds: MapBounds, center: LatLng): MapBounds {
+  const maxHalfLat = 0.035;
+  const maxHalfLng = 0.045;
+  return {
+    south: Math.max(bounds.south, center.lat - maxHalfLat),
+    north: Math.min(bounds.north, center.lat + maxHalfLat),
+    west: Math.max(bounds.west, center.lng - maxHalfLng),
+    east: Math.min(bounds.east, center.lng + maxHalfLng)
+  };
+}
+
+export async function fetchOsmTransitInBounds(
+  bounds: MapBounds,
   center: LatLng,
-  radiusMeters: number
-): Promise<{ lines: TransitLine[]; stopCount: number }> {
-  const cacheKey = `${center.lat.toFixed(2)}:${center.lng.toFixed(2)}:${radiusMeters}`;
+  signal?: AbortSignal
+): Promise<{ lines: TransitLine[]; stops: Stop[] }> {
+  const clamped = clampBounds(bounds, center);
+  const s = clamped.south.toFixed(3);
+  const w = clamped.west.toFixed(3);
+  const n = clamped.north.toFixed(3);
+  const e = clamped.east.toFixed(3);
+
+  const cacheKey = `${clamped.south.toFixed(2)}:${clamped.west.toFixed(2)}:${clamped.north.toFixed(2)}:${clamped.east.toFixed(2)}`;
   const cached = memoryCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-    return { lines: cached.lines, stopCount: cached.stopCount };
+    return { lines: cached.lines, stops: cached.stops };
   }
 
-  const localKey = `transit_osm_cache_${cacheKey}`;
+  const localKey = `transit_osm_bbox_${cacheKey}`;
   try {
     const rawLocal = localStorage.getItem(localKey);
     if (rawLocal) {
       const parsed = JSON.parse(rawLocal) as {
         timestamp: number;
         lines: TransitLine[];
-        stopCount: number;
+        stops: Stop[];
       };
       if (Date.now() - parsed.timestamp < CACHE_TTL_MS && parsed.lines.length > 0) {
         memoryCache.set(cacheKey, parsed);
-        return { lines: parsed.lines, stopCount: parsed.stopCount };
+        return { lines: parsed.lines, stops: parsed.stops };
       }
     }
   } catch {
     // Ignore storage read errors
   }
 
-  const cappedRadius = Math.min(2000, Math.max(500, radiusMeters));
   const query = `
-[out:json][timeout:10];
+[out:json][timeout:12];
 (
-  node["highway"="bus_stop"](around:${cappedRadius},${center.lat},${center.lng});
-  node["railway"="tram_stop"](around:${cappedRadius},${center.lat},${center.lng});
-  node["station"="subway"](around:${cappedRadius},${center.lat},${center.lng});
-  relation["type"="route"]["route"~"^(bus|tram|subway|light_rail|trolleybus)$"](around:${cappedRadius},${center.lat},${center.lng});
-);
+  node["highway"="bus_stop"](${s},${w},${n},${e});
+  node["public_transport"~"^(platform|stop_position)$"](${s},${w},${n},${e});
+  node["railway"~"^(tram_stop|station|halt)$"](${s},${w},${n},${e});
+)->.stops;
+.stops out body;
+rel(bn.stops)["type"="route"]["route"~"^(bus|tram|subway|light_rail|trolleybus|train|coach)$"];
 out body geom;
->;
-out skel qt;
 `.trim();
 
   let elements: OverpassElement[] = [];
 
   for (const endpoint of OVERPASS_ENDPOINTS) {
+    if (signal?.aborted) return { lines: [], stops: [] };
+
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 9000);
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timeoutId = setTimeout(() => controller.abort(), 11000);
+
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -290,6 +308,7 @@ out skel qt;
         signal: controller.signal
       });
       clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onExternalAbort);
       if (!res.ok) continue;
       const json = (await res.json()) as { elements?: OverpassElement[] };
       if (Array.isArray(json.elements) && json.elements.length > 0) {
@@ -298,26 +317,36 @@ out skel qt;
       }
     } catch {
       clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (signal?.aborted) return { lines: [], stops: [] };
     }
   }
 
   if (elements.length === 0) {
-    return { lines: [], stopCount: 0 };
+    return { lines: [], stops: [] };
   }
 
   const nodeMap = new Map<number, OverpassNode>();
   const relations: OverpassRelation[] = [];
-  const stopNodes: OverpassNode[] = [];
+  const stops: Stop[] = [];
+  const seenStopDedup = new Set<string>();
 
   for (const el of elements) {
     if (el.type === 'node') {
       nodeMap.set(el.id, el);
-      if (
-        el.tags?.highway === 'bus_stop' ||
-        el.tags?.railway === 'tram_stop' ||
-        el.tags?.station === 'subway'
-      ) {
-        stopNodes.push(el);
+      const name = el.tags?.name;
+      if (name) {
+        const key = `${name.toLowerCase()}-${el.lat.toFixed(3)}-${el.lon.toFixed(3)}`;
+        if (!seenStopDedup.has(key) && stops.length < 150) {
+          seenStopDedup.add(key);
+          stops.push({
+            id: `osm-stop-${el.id}`,
+            name,
+            lat: el.lat,
+            lng: el.lon,
+            code: el.tags?.ref
+          });
+        }
       }
     } else if (el.type === 'relation') {
       relations.push(el);
@@ -348,7 +377,7 @@ out skel qt;
     const existing = grouped.get(key);
     if (!existing) {
       grouped.set(key, {
-        shortName: shortName.slice(0, 8),
+        shortName: shortName.slice(0, 10),
         longName:
           tags.name ||
           `${dir.stops[0].name} ↔ ${dir.stops[dir.stops.length - 1].name}`,
@@ -387,13 +416,13 @@ out skel qt;
     };
   });
 
-  if (lines.length === 0 && stopNodes.length >= 2) {
-    lines = clusterStopsIntoLocalLines(stopNodes, center);
+  if (lines.length === 0 && stops.length >= 2) {
+    lines = clusterStopsIntoLocalLines(stops, center);
   }
 
-  const result = { lines: lines.slice(0, 24), stopCount: stopNodes.length };
+  const result = { lines: lines.slice(0, 60), stops };
 
-  if (result.lines.length > 0) {
+  if (result.lines.length > 0 || result.stops.length > 0) {
     const payload = { timestamp: Date.now(), ...result };
     memoryCache.set(cacheKey, payload);
     try {
@@ -404,6 +433,61 @@ out skel qt;
   }
 
   return result;
+}
+
+export async function fetchOsmTransitLines(
+  center: LatLng,
+  radiusMeters: number,
+  signal?: AbortSignal
+): Promise<{ lines: TransitLine[]; stops: Stop[]; stopCount: number }> {
+  const latDelta = radiusMeters / 111320;
+  const lngDelta = radiusMeters / (111320 * Math.max(0.25, Math.cos((center.lat * Math.PI) / 180)));
+  const bounds: MapBounds = {
+    south: center.lat - latDelta,
+    north: center.lat + latDelta,
+    west: center.lng - lngDelta,
+    east: center.lng + lngDelta
+  };
+  const { lines, stops } = await fetchOsmTransitInBounds(bounds, center, signal);
+  return { lines, stops, stopCount: stops.length };
+}
+
+export async function fetchOsrmRoute(
+  from: LatLng,
+  to: LatLng,
+  profile: 'foot' | 'bike' | 'driving'
+): Promise<{ durationMin: number; distanceMeters: number; polyline: LatLng[] } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const url = `https://router.project-osrm.org/route/v1/${profile}/${from.lng},${from.lat};${to.lng},${to.lat}?overview=simplified&geometries=geojson`;
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      routes?: Array<{
+        duration: number;
+        distance: number;
+        geometry?: { coordinates?: Array<[number, number]> };
+      }>;
+    };
+    const route = json.routes?.[0];
+    if (!route) return null;
+    const coords = route.geometry?.coordinates ?? [];
+    const polyline: LatLng[] =
+      coords.length >= 2
+        ? coords.map(([lng, lat]) => ({ lat, lng }))
+        : [from, to];
+
+    return {
+      durationMin: Math.max(1, Math.round(route.duration / 60)),
+      distanceMeters: Math.round(route.distance),
+      polyline
+    };
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
 }
 
 export async function geocodeSearch(

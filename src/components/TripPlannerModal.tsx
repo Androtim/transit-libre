@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowUpDown,
+  Bike,
   Briefcase,
   Footprints,
   Home,
   Leaf,
+  Loader2,
   MapPin,
   Navigation,
   X
 } from 'lucide-react';
 import { geocodeSearch } from '../services/osmService';
-import { planTrips } from '../services/tripPlanner';
+import { planTripsAsync } from '../services/tripPlanner';
 import {
   GeocodeResult,
   LatLng,
@@ -49,6 +52,7 @@ export function TripPlannerModal({
   const [activeField, setActiveField] = useState<'origin' | 'dest'>('dest');
   const [suggestions, setSuggestions] = useState<GeocodeResult[]>([]);
   const [itineraries, setItineraries] = useState<TripItinerary[]>([]);
+  const [isPlanning, setIsPlanning] = useState(false);
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
 
   // Autocomplete search
@@ -71,15 +75,20 @@ export function TripPlannerModal({
     }, 220);
 
     return () => clearTimeout(timer);
-  }, [originText, destText, activeField, currentCenter, lines]);
+  }, [originText, destText, activeField, destCoords, currentCenter, lines]);
 
   // Compute itineraries whenever origin & destination are set
   useEffect(() => {
     if (!destCoords) {
       setItineraries([]);
+      setIsPlanning(false);
+      onPreviewTrip(null);
       return;
     }
-    const results = planTrips(
+
+    let cancelled = false;
+    setIsPlanning(true);
+    planTripsAsync(
       originCoords,
       originText || 'Départ',
       destCoords,
@@ -87,14 +96,24 @@ export function TripPlannerModal({
       lines,
       settings,
       new Date()
-    );
-    setItineraries(results);
-    if (results.length > 0) {
-      setSelectedTripId(results[0].id);
-      onPreviewTrip(results[0]);
-    } else {
-      onPreviewTrip(null);
-    }
+    )
+      .then((results) => {
+        if (cancelled) return;
+        setItineraries(results);
+        if (results.length > 0) {
+          setSelectedTripId(results[0].id);
+          onPreviewTrip(results[0]);
+        } else {
+          onPreviewTrip(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsPlanning(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [originCoords, destCoords, originText, destText, lines, settings]);
 
   const handleSelectSuggestion = (item: GeocodeResult) => {
@@ -119,11 +138,309 @@ export function TripPlannerModal({
     setDestCoords(prevOriginCoords);
   };
 
-  // Quick local stop suggestions when destination is empty
   const quickStops = lines
     .flatMap((l) => l.directions[0].stops.slice(0, 2).map((s) => ({ line: l, stop: s })))
     .slice(0, 5);
 
+  // Split-screen results sheet (top 38% shows live map with drawn route!)
+  if (destCoords) {
+    return (
+      <section
+        className="trip-planner-results-sheet"
+        role="dialog"
+        aria-label="Alternatives d'itinéraire"
+      >
+        <div className="trip-results-header">
+          <button
+            type="button"
+            className="modal-close-btn"
+            onClick={() => {
+              setDestCoords(null);
+              setActiveField('dest');
+              onPreviewTrip(null);
+            }}
+            aria-label="Modifier la recherche"
+          >
+            <ArrowLeft size={17} />
+          </button>
+
+          <div
+            style={{
+              flex: 1,
+              minWidth: 0,
+              cursor: 'pointer'
+            }}
+            onClick={() => {
+              setDestCoords(null);
+              setActiveField('dest');
+              onPreviewTrip(null);
+            }}
+          >
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                color: 'var(--text-secondary)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis'
+              }}
+            >
+              De : {originText}
+            </div>
+            <div
+              style={{
+                fontSize: 15,
+                fontWeight: 800,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis'
+              }}
+            >
+              Vers : {destText}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="modal-close-btn"
+            onClick={handleSwap}
+            title="Inverser départ et arrivée"
+          >
+            <ArrowUpDown size={15} />
+          </button>
+
+          <button
+            type="button"
+            className="modal-close-btn"
+            onClick={onClose}
+            aria-label="Fermer"
+          >
+            <X size={17} />
+          </button>
+        </div>
+
+        <div className="modal-scroll" style={{ paddingTop: 10 }}>
+          {isPlanning ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 10,
+                padding: '28px 12px',
+                color: 'var(--text-secondary)',
+                fontWeight: 700,
+                fontSize: 14
+              }}
+            >
+              <Loader2 size={18} className="radar-pulse" />
+              Calcul des meilleurs trajets et alternatives...
+            </div>
+          ) : (
+            <>
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color: 'var(--text-secondary)',
+                  paddingLeft: 2
+                }}
+              >
+                {itineraries.length} alternatives disponibles — Départ maintenant
+              </div>
+
+              {itineraries.map((trip) => {
+                const isSelected = trip.id === selectedTripId;
+                return (
+                  <div
+                    key={trip.id}
+                    className={`itinerary-card ${isSelected ? 'is-selected' : ''}`}
+                    onClick={() => {
+                      setSelectedTripId(trip.id);
+                      onPreviewTrip(trip);
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {trip.badgeLabel && (
+                          <span className="itinerary-badge-pill">{trip.badgeLabel}</span>
+                        )}
+                        <span
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: 700,
+                            color: 'var(--text-secondary)'
+                          }}
+                        >
+                          {formatClockTime(trip.departureTime)} →{' '}
+                          {formatClockTime(trip.arrivalTime)}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 20, fontWeight: 900, whiteSpace: 'nowrap' }}>
+                        {trip.totalDurationMin} min
+                      </div>
+                    </div>
+
+                    <div className="itinerary-badges">
+                      {trip.legs.map((leg, idx) =>
+                        leg.type === 'walk' ? (
+                          <span
+                            key={idx}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 3,
+                              fontSize: 12,
+                              fontWeight: 700,
+                              color: 'var(--text-secondary)'
+                            }}
+                          >
+                            <Footprints size={13} />
+                            {leg.durationMin}m
+                          </span>
+                        ) : leg.type === 'bike' ? (
+                          <span
+                            key={idx}
+                            className="transit-badge"
+                            style={{ backgroundColor: '#0ea5e9', color: '#ffffff' }}
+                          >
+                            <Bike size={13} />
+                            Vélo • {formatDistance(leg.distanceMeters)}
+                          </span>
+                        ) : (
+                          <span
+                            key={idx}
+                            className="transit-badge"
+                            style={{
+                              backgroundColor: leg.line?.color || 'var(--accent)',
+                              color: getContrastTextColor(leg.line?.color || '#44B65B')
+                            }}
+                          >
+                            {leg.line && <ModeIcon mode={leg.line.mode} size={13} />}
+                            {leg.line?.shortName}
+                          </span>
+                        )
+                      )}
+                    </div>
+
+                    {isSelected && (
+                      <div className="trip-steps-box">
+                        <div
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 800,
+                            textTransform: 'uppercase',
+                            letterSpacing: '0.05em',
+                            color: 'var(--text-secondary)'
+                          }}
+                        >
+                          Comment y aller :
+                        </div>
+
+                        {trip.legs.map((leg, i) => (
+                          <div key={i} className="trip-step-row">
+                            <div style={{ flex: 1 }}>
+                              {leg.type === 'walk' ? (
+                                <>
+                                  🚶 Marchez jusqu’à <strong>{leg.toName}</strong>{' '}
+                                  <span style={{ color: 'var(--text-secondary)' }}>
+                                    ({formatDistance(leg.distanceMeters)})
+                                  </span>
+                                </>
+                              ) : leg.type === 'bike' ? (
+                                <>
+                                  🚲 Roulez à vélo jusqu’à <strong>{leg.toName}</strong>{' '}
+                                  <span style={{ color: 'var(--text-secondary)' }}>
+                                    ({formatDistance(leg.distanceMeters)})
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <strong
+                                    style={{
+                                      color: leg.line?.color,
+                                      fontWeight: 900
+                                    }}
+                                  >
+                                    {leg.line?.shortName}
+                                  </strong>{' '}
+                                  de <strong>{leg.fromName}</strong> à{' '}
+                                  <strong>{leg.toName}</strong>
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: 'var(--text-secondary)',
+                                      marginTop: 2
+                                    }}
+                                  >
+                                    Départ {leg.departureTime ? formatClockTime(leg.departureTime) : '--:--'} •{' '}
+                                    {leg.stopsCount} arrêts • Descente{' '}
+                                    {leg.arrivalTime ? formatClockTime(leg.arrivalTime) : '--:--'}
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                            <span style={{ fontWeight: 800, whiteSpace: 'nowrap' }}>
+                              {leg.durationMin} min
+                            </span>
+                          </div>
+                        ))}
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            marginTop: 6
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              fontSize: 12,
+                              fontWeight: 700,
+                              color: 'var(--accent-dark)'
+                            }}
+                          >
+                            <Leaf size={14} />
+                            {trip.co2SavedGrams} g CO₂ économisés
+                          </span>
+
+                          <button
+                            type="button"
+                            className="go-pill-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onStartGo(trip);
+                            }}
+                          >
+                            <Navigation size={15} fill="currentColor" />
+                            GO
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  // Full-screen search picker when no destination is chosen yet
   return (
     <div className="modal-sheet" role="dialog" aria-label="Planifier un trajet">
       <header className="modal-header">
@@ -156,13 +473,13 @@ export function TripPlannerModal({
               type="text"
               className="planner-input"
               value={destText}
-              autoFocus={!initialDestination}
+              autoFocus
               onFocus={() => setActiveField('dest')}
               onChange={(e) => {
                 setDestText(e.target.value);
                 setDestCoords(null);
               }}
-              placeholder="Où allez-vous ?"
+              placeholder="Où allez-vous ? (adresse, gare, arrêt...)"
             />
           </div>
 
@@ -176,7 +493,6 @@ export function TripPlannerModal({
           </button>
         </div>
 
-        {/* Saved places shortcuts */}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {settings.home && (
             <button
@@ -204,25 +520,23 @@ export function TripPlannerModal({
               Travail
             </button>
           )}
-          {!destCoords &&
-            quickStops.map(({ line, stop }) => (
-              <button
-                key={`${line.id}-${stop.id}`}
-                type="button"
-                className="filter-pill"
-                onClick={() => {
-                  setDestText(stop.name);
-                  setDestCoords({ lat: stop.lat, lng: stop.lng });
-                  setSuggestions([]);
-                }}
-              >
-                <MapPin size={12} />
-                {stop.name}
-              </button>
-            ))}
+          {quickStops.map(({ line, stop }) => (
+            <button
+              key={`${line.id}-${stop.id}`}
+              type="button"
+              className="filter-pill"
+              onClick={() => {
+                setDestText(stop.name);
+                setDestCoords({ lat: stop.lat, lng: stop.lng });
+                setSuggestions([]);
+              }}
+            >
+              <MapPin size={12} />
+              {stop.name}
+            </button>
+          ))}
         </div>
 
-        {/* Autocomplete dropdown */}
         {suggestions.length > 0 && (
           <div className="settings-group">
             {suggestions.map((item) => (
@@ -233,7 +547,7 @@ export function TripPlannerModal({
                 onClick={() => handleSelectSuggestion(item)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <MapPin size={16} style={{ color: 'var(--accent)' }} />
+                  <MapPin size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                   <div>
                     <div style={{ fontSize: 14, fontWeight: 700 }}>{item.name}</div>
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
@@ -244,166 +558,6 @@ export function TripPlannerModal({
               </div>
             ))}
           </div>
-        )}
-
-        {/* Itineraries list */}
-        {destCoords && (
-          <>
-            <div
-              style={{
-                fontSize: 12,
-                fontWeight: 700,
-                color: 'var(--text-secondary)',
-                paddingLeft: 4
-              }}
-            >
-              {itineraries.length > 0
-                ? `${itineraries.length} itinéraires proposés — Départ maintenant`
-                : 'Aucun itinéraire trouvé à proximité'}
-            </div>
-
-            {itineraries.map((trip) => {
-              const isSelected = trip.id === selectedTripId;
-              return (
-                <div
-                  key={trip.id}
-                  className={`itinerary-card ${isSelected ? 'is-selected' : ''}`}
-                  onClick={() => {
-                    setSelectedTripId(trip.id);
-                    onPreviewTrip(trip);
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between'
-                    }}
-                  >
-                    <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-secondary)' }}>
-                      {formatClockTime(trip.departureTime)} →{' '}
-                      {formatClockTime(trip.arrivalTime)}
-                    </div>
-                    <div style={{ fontSize: 20, fontWeight: 900 }}>
-                      {trip.totalDurationMin} min
-                    </div>
-                  </div>
-
-                  <div className="itinerary-badges">
-                    {trip.legs.map((leg, idx) =>
-                      leg.type === 'walk' ? (
-                        <span
-                          key={idx}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 3,
-                            fontSize: 12,
-                            fontWeight: 700,
-                            color: 'var(--text-secondary)'
-                          }}
-                        >
-                          <Footprints size={13} />
-                          {leg.durationMin}m
-                        </span>
-                      ) : (
-                        <span
-                          key={idx}
-                          className="transit-badge"
-                          style={{
-                            backgroundColor: leg.line?.color || 'var(--accent)',
-                            color: getContrastTextColor(leg.line?.color || '#44B65B')
-                          }}
-                        >
-                          {leg.line && <ModeIcon mode={leg.line.mode} size={13} />}
-                          {leg.line?.shortName}
-                        </span>
-                      )
-                    )}
-                  </div>
-
-                  {isSelected && (
-                    <div
-                      style={{
-                        borderTop: '1px solid var(--border)',
-                        paddingTop: 10,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 8
-                      }}
-                    >
-                      {trip.legs.map((leg, i) => (
-                        <div
-                          key={i}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            fontSize: 12.5,
-                            gap: 8
-                          }}
-                        >
-                          <span>
-                            {leg.type === 'walk' ? (
-                              <>
-                                🚶 Marcher vers <strong>{leg.toName}</strong> (
-                                {formatDistance(leg.distanceMeters)})
-                              </>
-                            ) : (
-                              <>
-                                <strong>
-                                  {leg.line?.shortName}
-                                </strong>{' '}
-                                de {leg.fromName} à <strong>{leg.toName}</strong> ({leg.stopsCount}{' '}
-                                arrêts)
-                              </>
-                            )}
-                          </span>
-                          <span style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
-                            {leg.durationMin} min
-                          </span>
-                        </div>
-                      ))}
-
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          marginTop: 4
-                        }}
-                      >
-                        <span
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 5,
-                            fontSize: 12,
-                            fontWeight: 700,
-                            color: 'var(--accent-dark)'
-                          }}
-                        >
-                          <Leaf size={14} />
-                          {trip.co2SavedGrams} g CO₂ économisés
-                        </span>
-
-                        <button
-                          type="button"
-                          className="go-pill-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onStartGo(trip);
-                          }}
-                        >
-                          <Navigation size={15} fill="currentColor" />
-                          GO
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </>
         )}
       </div>
     </div>

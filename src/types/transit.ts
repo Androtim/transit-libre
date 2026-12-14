@@ -5,6 +5,13 @@ export interface LatLng {
   lng: number;
 }
 
+export interface MapBounds {
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+}
+
 export interface Stop {
   id: string;
   name: string;
@@ -68,7 +75,7 @@ export interface LiveVehicle {
 }
 
 export interface TripLeg {
-  type: 'walk' | 'transit';
+  type: 'walk' | 'transit' | 'bike';
   durationMin: number;
   distanceMeters: number;
   fromName: string;
@@ -84,6 +91,7 @@ export interface TripLeg {
 
 export interface TripItinerary {
   id: string;
+  badgeLabel?: string;
   totalDurationMin: number;
   walkDistanceMeters: number;
   departureTime: Date;

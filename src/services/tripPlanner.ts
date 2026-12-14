@@ -1,11 +1,13 @@
 import {
   LatLng,
+  LineDirection,
   TransitLine,
   TripItinerary,
   TripLeg,
   UserSettings
 } from '../types/transit';
 import { haversineDistance } from '../utils/geo';
+import { fetchOsmTransitLines, fetchOsrmRoute } from './osmService';
 import { getUpcomingDepartures } from './scheduleEngine';
 
 interface StopCandidate {
@@ -49,7 +51,7 @@ function findNearbyStopCandidates(
       }
     }
   }
-  return candidates;
+  return candidates.sort((a, b) => a.walkMeters - b.walkMeters);
 }
 
 function estimateRideMin(line: TransitLine, stopsCount: number): number {
@@ -58,21 +60,89 @@ function estimateRideMin(line: TransitLine, stopsCount: number): number {
   return Math.max(2, Math.round(stopsCount * perStop));
 }
 
-export function planTrips(
+function sliceDirectionPolyline(dir: LineDirection, fromIdx: number, toIdx: number): LatLng[] {
+  const stopsSlice = dir.stops.slice(fromIdx, toIdx + 1).map((s) => ({ lat: s.lat, lng: s.lng }));
+  if (dir.polyline.length < 4 || dir.stops.length < 2) {
+    return stopsSlice;
+  }
+
+  const startStop = dir.stops[fromIdx];
+  const endStop = dir.stops[toIdx];
+  let bestPolyStart = 0;
+  let bestPolyStartDist = Infinity;
+  let bestPolyEnd = dir.polyline.length - 1;
+  let bestPolyEndDist = Infinity;
+
+  for (let i = 0; i < dir.polyline.length; i++) {
+    const dStart = haversineDistance(dir.polyline[i], startStop);
+    if (dStart < bestPolyStartDist) {
+      bestPolyStartDist = dStart;
+      bestPolyStart = i;
+    }
+    const dEnd = haversineDistance(dir.polyline[i], endStop);
+    if (dEnd < bestPolyEndDist) {
+      bestPolyEndDist = dEnd;
+      bestPolyEnd = i;
+    }
+  }
+
+  if (bestPolyStart < bestPolyEnd) {
+    return dir.polyline.slice(bestPolyStart, bestPolyEnd + 1);
+  }
+  return stopsSlice;
+}
+
+export async function planTripsAsync(
   origin: LatLng,
   originName: string,
   dest: LatLng,
   destName: string,
-  lines: TransitLine[],
+  baseLines: TransitLine[],
   settings: UserSettings,
   targetTime: Date
-): TripItinerary[] {
+): Promise<TripItinerary[]> {
   const walkSpeed = Math.max(50, settings.walkSpeedMpm);
-  const directWalkMeters = haversineDistance(origin, dest);
-  const itineraries: TripItinerary[] = [];
+  const directMeters = haversineDistance(origin, dest);
+
+  // Merge destination OSM lines if needed so cross-city searches have real stops
+  let allLines = baseLines;
+  const destNearStopsCount = findNearbyStopCandidates(dest, baseLines, 1200).length;
+  const originNearStopsCount = findNearbyStopCandidates(origin, baseLines, 1200).length;
+
+  const extraFetches: Array<Promise<{ lines: TransitLine[] }>> = [];
+  if (destNearStopsCount < 2) {
+    extraFetches.push(fetchOsmTransitLines(dest, 1100));
+  }
+  if (originNearStopsCount < 2) {
+    extraFetches.push(fetchOsmTransitLines(origin, 1100));
+  }
+
+  const osrmBikePromise =
+    directMeters <= 20000 ? fetchOsrmRoute(origin, dest, 'bike') : Promise.resolve(null);
+  const osrmWalkPromise =
+    directMeters <= 10000 ? fetchOsrmRoute(origin, dest, 'foot') : Promise.resolve(null);
+
+  const [fetchedSets, bikeOsrm, walkOsrm] = await Promise.all([
+    Promise.all(extraFetches),
+    osrmBikePromise,
+    osrmWalkPromise
+  ]);
+
+  if (fetchedSets.length > 0) {
+    const mergedMap = new Map<string, TransitLine>();
+    for (const l of baseLines) mergedMap.set(l.id, l);
+    for (const set of fetchedSets) {
+      for (const l of set.lines) {
+        if (!mergedMap.has(l.id)) mergedMap.set(l.id, l);
+      }
+    }
+    allLines = Array.from(mergedMap.values());
+  }
+
+  const transitItineraries: TripItinerary[] = [];
 
   // 1. Direct transit routes (1 line)
-  const originCandidates = findNearbyStopCandidates(origin, lines, 950);
+  const originCandidates = findNearbyStopCandidates(origin, allLines, 1400);
 
   for (const start of originCandidates) {
     const dir = start.line.directions[start.directionIndex];
@@ -87,11 +157,17 @@ export function planTrips(
       }
     }
 
-    if (bestDestIdx <= start.stopIndex || bestDestWalk > 1100) continue;
+    if (bestDestIdx <= start.stopIndex || bestDestWalk > 1400) continue;
 
     const walk1Min = Math.max(1, Math.round(start.walkMeters / walkSpeed));
     const arrivalAtStop = new Date(targetTime.getTime() + walk1Min * 60000);
-    const deps = getUpcomingDepartures(start.line, start.directionIndex, start.stopIndex, arrivalAtStop, 2);
+    const deps = getUpcomingDepartures(
+      start.line,
+      start.directionIndex,
+      start.stopIndex,
+      arrivalAtStop,
+      2
+    );
     if (deps.length === 0) continue;
 
     const chosenDep = deps[0];
@@ -99,12 +175,15 @@ export function planTrips(
     const alightTime = new Date(chosenDep.estimatedTime.getTime() + rideMin * 60000);
     const walk2Min = Math.max(1, Math.round(bestDestWalk / walkSpeed));
     const finalArrival = new Date(alightTime.getTime() + walk2Min * 60000);
-    const totalDurationMin = Math.max(1, Math.round((finalArrival.getTime() - targetTime.getTime()) / 60000));
+    const totalDurationMin = Math.max(
+      1,
+      Math.round((finalArrival.getTime() - targetTime.getTime()) / 60000)
+    );
 
     const segmentStops = dir.stops.slice(start.stopIndex, bestDestIdx + 1);
     const legs: TripLeg[] = [];
 
-    if (start.walkMeters > 40) {
+    if (start.walkMeters > 35) {
       legs.push({
         type: 'walk',
         durationMin: walk1Min,
@@ -121,7 +200,7 @@ export function planTrips(
       distanceMeters: Math.round(haversineDistance(start, dir.stops[bestDestIdx])),
       fromName: start.stopName,
       toName: dir.stops[bestDestIdx].name,
-      polyline: segmentStops.map((s) => ({ lat: s.lat, lng: s.lng })),
+      polyline: sliceDirectionPolyline(dir, start.stopIndex, bestDestIdx),
       line: start.line,
       directionIndex: start.directionIndex,
       stopsCount: bestDestIdx - start.stopIndex,
@@ -130,7 +209,7 @@ export function planTrips(
       stopNames: segmentStops.map((s) => s.name)
     });
 
-    if (bestDestWalk > 40) {
+    if (bestDestWalk > 35) {
       legs.push({
         type: 'walk',
         durationMin: walk2Min,
@@ -141,23 +220,24 @@ export function planTrips(
       });
     }
 
-    itineraries.push({
+    transitItineraries.push({
       id: `direct-${start.line.id}-${start.directionIndex}`,
+      badgeLabel: 'Direct',
       totalDurationMin,
       walkDistanceMeters: Math.round(start.walkMeters + bestDestWalk),
       departureTime: targetTime,
       arrivalTime: finalArrival,
       legs,
-      co2SavedGrams: Math.round((directWalkMeters / 1000) * 165)
+      co2SavedGrams: Math.round((directMeters / 1000) * 165)
     });
   }
 
   // 2. 1-Transfer transit routes (2 lines)
-  const destCandidates = findNearbyStopCandidates(dest, lines, 900);
-  for (const leg1Start of originCandidates.slice(0, 6)) {
+  const destCandidates = findNearbyStopCandidates(dest, allLines, 1400);
+  for (const leg1Start of originCandidates.slice(0, 12)) {
     const dir1 = leg1Start.line.directions[leg1Start.directionIndex];
 
-    for (const leg2End of destCandidates.slice(0, 6)) {
+    for (const leg2End of destCandidates.slice(0, 12)) {
       if (leg1Start.line.id === leg2End.line.id) continue;
       const dir2 = leg2End.line.directions[leg2End.directionIndex];
 
@@ -170,7 +250,7 @@ export function planTrips(
       for (let i1 = leg1Start.stopIndex + 1; i1 < dir1.stops.length; i1++) {
         for (let i2 = 0; i2 < leg2End.stopIndex; i2++) {
           const dist = haversineDistance(dir1.stops[i1], dir2.stops[i2]);
-          if (dist <= 260 && (!bestTransfer || dist < bestTransfer.transferDist)) {
+          if (dist <= 400 && (!bestTransfer || dist < bestTransfer.transferDist)) {
             bestTransfer = { i1, i2, transferDist: dist };
           }
         }
@@ -180,7 +260,13 @@ export function planTrips(
 
       const walk1Min = Math.max(1, Math.round(leg1Start.walkMeters / walkSpeed));
       const arrStop1 = new Date(targetTime.getTime() + walk1Min * 60000);
-      const deps1 = getUpcomingDepartures(leg1Start.line, leg1Start.directionIndex, leg1Start.stopIndex, arrStop1, 1);
+      const deps1 = getUpcomingDepartures(
+        leg1Start.line,
+        leg1Start.directionIndex,
+        leg1Start.stopIndex,
+        arrStop1,
+        1
+      );
       if (deps1.length === 0) continue;
 
       const ride1Min = estimateRideMin(leg1Start.line, bestTransfer.i1 - leg1Start.stopIndex);
@@ -188,20 +274,29 @@ export function planTrips(
       const transferWalkMin = Math.max(2, Math.round(bestTransfer.transferDist / walkSpeed) + 1);
       const readyAtStop2 = new Date(arrTransfer.getTime() + transferWalkMin * 60000);
 
-      const deps2 = getUpcomingDepartures(leg2End.line, leg2End.directionIndex, bestTransfer.i2, readyAtStop2, 1);
+      const deps2 = getUpcomingDepartures(
+        leg2End.line,
+        leg2End.directionIndex,
+        bestTransfer.i2,
+        readyAtStop2,
+        1
+      );
       if (deps2.length === 0) continue;
 
       const ride2Min = estimateRideMin(leg2End.line, leg2End.stopIndex - bestTransfer.i2);
       const alight2 = new Date(deps2[0].estimatedTime.getTime() + ride2Min * 60000);
       const walk3Min = Math.max(1, Math.round(leg2End.walkMeters / walkSpeed));
       const finalArrival = new Date(alight2.getTime() + walk3Min * 60000);
-      const totalDurationMin = Math.max(1, Math.round((finalArrival.getTime() - targetTime.getTime()) / 60000));
+      const totalDurationMin = Math.max(
+        1,
+        Math.round((finalArrival.getTime() - targetTime.getTime()) / 60000)
+      );
 
       const seg1Stops = dir1.stops.slice(leg1Start.stopIndex, bestTransfer.i1 + 1);
       const seg2Stops = dir2.stops.slice(bestTransfer.i2, leg2End.stopIndex + 1);
 
       const legs: TripLeg[] = [];
-      if (leg1Start.walkMeters > 40) {
+      if (leg1Start.walkMeters > 35) {
         legs.push({
           type: 'walk',
           durationMin: walk1Min,
@@ -217,7 +312,7 @@ export function planTrips(
         distanceMeters: Math.round(haversineDistance(leg1Start, dir1.stops[bestTransfer.i1])),
         fromName: leg1Start.stopName,
         toName: dir1.stops[bestTransfer.i1].name,
-        polyline: seg1Stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+        polyline: sliceDirectionPolyline(dir1, leg1Start.stopIndex, bestTransfer.i1),
         line: leg1Start.line,
         directionIndex: leg1Start.directionIndex,
         stopsCount: bestTransfer.i1 - leg1Start.stopIndex,
@@ -242,7 +337,7 @@ export function planTrips(
         distanceMeters: Math.round(haversineDistance(dir2.stops[bestTransfer.i2], leg2End)),
         fromName: dir2.stops[bestTransfer.i2].name,
         toName: leg2End.stopName,
-        polyline: seg2Stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+        polyline: sliceDirectionPolyline(dir2, bestTransfer.i2, leg2End.stopIndex),
         line: leg2End.line,
         directionIndex: leg2End.directionIndex,
         stopsCount: leg2End.stopIndex - bestTransfer.i2,
@@ -250,7 +345,7 @@ export function planTrips(
         arrivalTime: alight2,
         stopNames: seg2Stops.map((s) => s.name)
       });
-      if (leg2End.walkMeters > 40) {
+      if (leg2End.walkMeters > 35) {
         legs.push({
           type: 'walk',
           durationMin: walk3Min,
@@ -261,54 +356,160 @@ export function planTrips(
         });
       }
 
-      itineraries.push({
+      transitItineraries.push({
         id: `xfer-${leg1Start.line.id}-${leg2End.line.id}`,
+        badgeLabel: '1 correspondance',
         totalDurationMin,
-        walkDistanceMeters: Math.round(leg1Start.walkMeters + bestTransfer.transferDist + leg2End.walkMeters),
+        walkDistanceMeters: Math.round(
+          leg1Start.walkMeters + bestTransfer.transferDist + leg2End.walkMeters
+        ),
         departureTime: targetTime,
         arrivalTime: finalArrival,
         legs,
-        co2SavedGrams: Math.round((directWalkMeters / 1000) * 165)
+        co2SavedGrams: Math.round((directMeters / 1000) * 165)
       });
     }
   }
 
-  // 3. Direct walk option if <= 3.5 km
-  if (directWalkMeters <= 3500) {
-    const walkMin = Math.max(1, Math.round(directWalkMeters / walkSpeed));
-    const arrivalTime = new Date(targetTime.getTime() + walkMin * 60000);
-    itineraries.push({
-      id: 'walk-only',
-      totalDurationMin: walkMin,
-      walkDistanceMeters: Math.round(directWalkMeters),
+  // Deduplicate transit options by line chain
+  const seenTransit = new Set<string>();
+  const uniqueTransit = transitItineraries
+    .sort((a, b) => a.totalDurationMin - b.totalDurationMin)
+    .filter((it) => {
+      const sig = it.legs
+        .filter((l) => l.type === 'transit')
+        .map((l) => l.line?.shortName)
+        .join('>');
+      if (seenTransit.has(sig)) return false;
+      seenTransit.add(sig);
+      return true;
+    })
+    .slice(0, 4);
+
+  // 3. Fallback Bus corridor if no direct/transfer OSM lines connected origin & dest
+  if (uniqueTransit.length === 0 && directMeters > 700) {
+    const driveRoute = await fetchOsrmRoute(origin, dest, 'driving');
+    const busDist = driveRoute?.distanceMeters ?? Math.round(directMeters * 1.25);
+    const busRideMin = driveRoute
+      ? Math.max(4, Math.round(driveRoute.durationMin * 1.35))
+      : Math.max(5, Math.round((busDist / 1000) * 3.2));
+    const waitMin = 4;
+    const totalMin = waitMin + busRideMin;
+    const depTime = new Date(targetTime.getTime() + waitMin * 60000);
+    const arrTime = new Date(targetTime.getTime() + totalMin * 60000);
+    const nearestLine = originCandidates[0]?.line;
+
+    uniqueTransit.push({
+      id: 'corridor-bus',
+      badgeLabel: 'Bus estimé',
+      totalDurationMin: totalMin,
+      walkDistanceMeters: 180,
       departureTime: targetTime,
-      arrivalTime,
+      arrivalTime: arrTime,
+      co2SavedGrams: Math.round((busDist / 1000) * 140),
+      legs: [
+        {
+          type: 'transit',
+          durationMin: busRideMin,
+          distanceMeters: busDist,
+          fromName: originCandidates[0]?.stopName ?? originName,
+          toName: destCandidates[0]?.stopName ?? destName,
+          polyline: driveRoute?.polyline ?? [origin, dest],
+          line: nearestLine ?? {
+            id: 'est-bus',
+            shortName: 'Bus',
+            longName: `${originName} → ${destName}`,
+            mode: 'bus',
+            color: '#0072CE',
+            operator: 'Réseau local',
+            directions: [
+              {
+                id: 'est-d0',
+                headsign: destName,
+                stops: [],
+                polyline: [],
+                frequencyPeakMin: 10,
+                frequencyOffPeakMin: 15,
+                firstDepartureHour: 6,
+                lastDepartureHour: 22
+              },
+              {
+                id: 'est-d1',
+                headsign: originName,
+                stops: [],
+                polyline: [],
+                frequencyPeakMin: 10,
+                frequencyOffPeakMin: 15,
+                firstDepartureHour: 6,
+                lastDepartureHour: 22
+              }
+            ],
+            source: 'osm'
+          },
+          stopsCount: Math.max(2, Math.round(busDist / 380)),
+          departureTime: depTime,
+          arrivalTime: arrTime
+        }
+      ]
+    });
+  }
+
+  // Mark fastest transit option
+  if (uniqueTransit.length > 0) {
+    uniqueTransit[0] = { ...uniqueTransit[0], badgeLabel: 'Le plus rapide' };
+  }
+
+  const finalResults: TripItinerary[] = [...uniqueTransit];
+
+  // 4. Bike alternative
+  if (directMeters <= 20000) {
+    const bikeDist = bikeOsrm?.distanceMeters ?? Math.round(directMeters * 1.15);
+    const bikeMin = bikeOsrm?.durationMin ?? Math.max(2, Math.round(bikeDist / 240));
+    finalResults.push({
+      id: 'bike-only',
+      badgeLabel: 'À vélo',
+      totalDurationMin: bikeMin,
+      walkDistanceMeters: 0,
+      departureTime: targetTime,
+      arrivalTime: new Date(targetTime.getTime() + bikeMin * 60000),
+      co2SavedGrams: Math.round((bikeDist / 1000) * 170),
+      legs: [
+        {
+          type: 'bike',
+          durationMin: bikeMin,
+          distanceMeters: bikeDist,
+          fromName: originName,
+          toName: destName,
+          polyline: bikeOsrm?.polyline ?? [origin, dest]
+        }
+      ]
+    });
+  }
+
+  // 5. Walk alternative
+  if (directMeters <= 10000 || finalResults.length === 0) {
+    const walkDist = walkOsrm?.distanceMeters ?? Math.round(directMeters * 1.15);
+    const walkMin = walkOsrm?.durationMin ?? Math.max(1, Math.round(walkDist / walkSpeed));
+    finalResults.push({
+      id: 'walk-only',
+      badgeLabel: 'À pied',
+      totalDurationMin: walkMin,
+      walkDistanceMeters: walkDist,
+      departureTime: targetTime,
+      arrivalTime: new Date(targetTime.getTime() + walkMin * 60000),
+      co2SavedGrams: Math.round((walkDist / 1000) * 170),
       legs: [
         {
           type: 'walk',
           durationMin: walkMin,
-          distanceMeters: Math.round(directWalkMeters),
+          distanceMeters: walkDist,
           fromName: originName,
           toName: destName,
-          polyline: [origin, dest]
+          polyline: walkOsrm?.polyline ?? [origin, dest]
         }
-      ],
-      co2SavedGrams: Math.round((directWalkMeters / 1000) * 170)
+      ]
     });
   }
 
-  // Deduplicate by signature and sort by earliest arrival / shortest duration
-  const seen = new Set<string>();
-  const unique = itineraries
-    .sort((a, b) => a.totalDurationMin - b.totalDurationMin)
-    .filter((it) => {
-      const sig = it.legs
-        .map((l) => (l.type === 'transit' ? `${l.line?.shortName}` : 'W'))
-        .join('-');
-      if (seen.has(sig)) return false;
-      seen.add(sig);
-      return true;
-    });
-
-  return unique.slice(0, 5);
+  return finalResults.slice(0, 6);
 }

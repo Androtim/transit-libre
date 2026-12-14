@@ -19,10 +19,12 @@ export function GoNavigationOverlay({ trip, onStopGo }: GoNavigationOverlayProps
   const instructionTitle =
     currentLeg.type === 'walk'
       ? `Marchez vers ${currentLeg.toName}`
+      : currentLeg.type === 'bike'
+      ? `Roulez à vélo vers ${currentLeg.toName}`
       : `Prenez ${currentLeg.line?.shortName} jusqu’à ${currentLeg.toName}`;
 
   const instructionSubtitle =
-    currentLeg.type === 'walk'
+    currentLeg.type === 'walk' || currentLeg.type === 'bike'
       ? `${currentLeg.durationMin} min • ${formatDistance(currentLeg.distanceMeters)}`
       : `${currentLeg.stopsCount ?? 1} arrêts • Descente prévue à ${
           currentLeg.arrivalTime ? formatClockTime(currentLeg.arrivalTime) : '--:--'

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, Maximize2, Minimize2, Settings } from 'lucide-react';
 import { BottomSheet, LineFilter, SheetSnap } from './components/BottomSheet';
 import { GoNavigationOverlay } from './components/GoNavigationOverlay';
@@ -7,10 +7,12 @@ import { SettingsModal } from './components/SettingsModal';
 import { TransitMap } from './components/TransitMap';
 import { TripPlannerModal } from './components/TripPlannerModal';
 import { PRESET_CITIES } from './data/presets';
-import { fetchOsmTransitLines } from './services/osmService';
+import { fetchOsmTransitInBounds, fetchOsmTransitLines } from './services/osmService';
 import { getLiveVehicles, getUpcomingDepartures } from './services/scheduleEngine';
 import {
   LatLng,
+  MapBounds,
+  Stop,
   TransitLine,
   TripItinerary,
   UserSettings
@@ -47,10 +49,14 @@ export function App() {
 
   const [activeCityId, setActiveCityId] = useState<string>('paris');
   const [mapCenter, setMapCenter] = useState<LatLng>(PRESET_CITIES[0].center);
+  const [mapZoom, setMapZoom] = useState<number>(15);
   const [userGps, setUserGps] = useState<LatLng | null>(null);
   const [isExploringMovedMap, setIsExploringMovedMap] = useState(false);
 
   const [lines, setLines] = useState<TransitLine[]>(PRESET_CITIES[0].lines);
+  const [visibleStops, setVisibleStops] = useState<Stop[]>(() =>
+    PRESET_CITIES[0].lines.flatMap((l) => l.directions[0].stops)
+  );
   const [sourceLabel, setSourceLabel] = useState<string>('Paris • RATP / IDFM');
   const [isLoadingOsm, setIsLoadingOsm] = useState(false);
 
@@ -74,6 +80,9 @@ export function App() {
   const [now, setNow] = useState<Date>(() => new Date());
   const [vehicleTick, setVehicleTick] = useState<Date>(() => new Date());
 
+  const viewportDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewportAbortRef = useRef<AbortController | null>(null);
+
   // Save settings to localStorage and sync document theme attributes
   useEffect(() => {
     try {
@@ -95,40 +104,64 @@ export function App() {
     };
   }, []);
 
+  const applyOsmResultOrFallback = useCallback(
+    (
+      osmLines: TransitLine[],
+      osmStops: Stop[],
+      center: LatLng,
+      fallbackCityId?: string
+    ) => {
+      const nearestPreset = PRESET_CITIES.reduce(
+        (best, city) => {
+          const d = haversineDistance(center, city.center);
+          return d < best.dist ? { city, dist: d } : best;
+        },
+        { city: PRESET_CITIES[0], dist: Infinity }
+      );
+
+      if (osmLines.length >= 2) {
+        setLines(osmLines);
+        setVisibleStops(
+          osmStops.length > 0 ? osmStops : osmLines.flatMap((l) => l.directions[0].stops)
+        );
+        setSourceLabel(`Zone affichée • ${osmLines.length} lignes, ${osmStops.length} arrêts`);
+      } else if (nearestPreset.dist <= 18000) {
+        setLines(nearestPreset.city.lines);
+        setVisibleStops(
+          osmStops.length > 0
+            ? osmStops
+            : nearestPreset.city.lines.flatMap((l) => l.directions[0].stops)
+        );
+        setActiveCityId(nearestPreset.city.id);
+        setSourceLabel(`${nearestPreset.city.name} • ${nearestPreset.city.network}`);
+      } else if (osmLines.length > 0) {
+        setLines(osmLines);
+        setVisibleStops(osmStops);
+        setSourceLabel(`Zone affichée • ${osmLines.length} lignes`);
+      } else if (fallbackCityId) {
+        const preset = PRESET_CITIES.find((c) => c.id === fallbackCityId) ?? PRESET_CITIES[0];
+        setLines(preset.lines);
+        setVisibleStops(preset.lines.flatMap((l) => l.directions[0].stops));
+        setSourceLabel(`${preset.name} • ${preset.network}`);
+      }
+    },
+    []
+  );
+
   const loadHybridLines = useCallback(
     async (center: LatLng, fallbackCityId?: string) => {
       setIsLoadingOsm(true);
       try {
-        const { lines: osmLines, stopCount } = await fetchOsmTransitLines(
+        const { lines: osmLines, stops: osmStops } = await fetchOsmTransitLines(
           center,
           settings.searchRadiusMeters
         );
-
-        const nearestPreset = PRESET_CITIES.reduce((best, city) => {
-          const d = haversineDistance(center, city.center);
-          return d < best.dist ? { city, dist: d } : best;
-        }, { city: PRESET_CITIES[0], dist: Infinity });
-
-        if (osmLines.length >= 3) {
-          setLines(osmLines);
-          setSourceLabel(`OpenStreetMap (${osmLines.length} lignes, ${stopCount} arrêts)`);
-        } else if (nearestPreset.dist <= 18000) {
-          setLines(nearestPreset.city.lines);
-          setActiveCityId(nearestPreset.city.id);
-          setSourceLabel(`${nearestPreset.city.name} • ${nearestPreset.city.network}`);
-        } else if (osmLines.length > 0) {
-          setLines(osmLines);
-          setSourceLabel(`OpenStreetMap (${osmLines.length} lignes locales)`);
-        } else if (fallbackCityId) {
-          const preset = PRESET_CITIES.find((c) => c.id === fallbackCityId) ?? PRESET_CITIES[0];
-          setLines(preset.lines);
-          setSourceLabel(`${preset.name} • ${preset.network}`);
-        }
+        applyOsmResultOrFallback(osmLines, osmStops, center, fallbackCityId);
       } finally {
         setIsLoadingOsm(false);
       }
     },
-    [settings.searchRadiusMeters]
+    [settings.searchRadiusMeters, applyOsmResultOrFallback]
   );
 
   // Initial geolocation attempt + background OSM load
@@ -177,13 +210,16 @@ export function App() {
     setIsExploringMovedMap(false);
     setSelectedLineId(null);
     setLines(city.lines);
+    setVisibleStops(city.lines.flatMap((l) => l.directions[0].stops));
     setSourceLabel(`${city.name} • ${city.network}`);
     loadHybridLines(city.center, city.id);
   };
 
-  const handleMapCenterChanged = useCallback(
-    (newCenter: LatLng) => {
+  const handleViewportChange = useCallback(
+    (newCenter: LatLng, bounds: MapBounds, zoom: number) => {
       setMapCenter(newCenter);
+      setMapZoom(zoom);
+
       if (userGps && haversineDistance(userGps, newCenter) > 180) {
         setIsExploringMovedMap(true);
       } else if (!userGps) {
@@ -192,8 +228,36 @@ export function App() {
           setIsExploringMovedMap(true);
         }
       }
+
+      if (selectedLineId || activeGoTrip || isPlannerOpen) return;
+
+      if (viewportDebounceRef.current) {
+        clearTimeout(viewportDebounceRef.current);
+      }
+      if (zoom < 12) return;
+
+      viewportDebounceRef.current = setTimeout(async () => {
+        viewportAbortRef.current?.abort();
+        const controller = new AbortController();
+        viewportAbortRef.current = controller;
+
+        setIsLoadingOsm(true);
+        try {
+          const { lines: osmLines, stops: osmStops } = await fetchOsmTransitInBounds(
+            bounds,
+            newCenter,
+            controller.signal
+          );
+          if (controller.signal.aborted) return;
+          applyOsmResultOrFallback(osmLines, osmStops, newCenter);
+        } finally {
+          if (!controller.signal.aborted) {
+            setIsLoadingOsm(false);
+          }
+        }
+      }, 550);
     },
-    [userGps, activeCityId]
+    [userGps, activeCityId, selectedLineId, activeGoTrip, isPlannerOpen, applyOsmResultOrFallback]
   );
 
   const handleSwapDirection = (lineId: string) => {
@@ -352,13 +416,16 @@ export function App() {
           userGps={userGps}
           isExploringMovedMap={isExploringMovedMap}
           themeMode={settings.themeMode}
+          allLines={lines}
+          visibleStops={visibleStops}
           selectedLine={selectedLine}
           selectedDirection={selectedDirection}
           selectedStopIndex={selectedStopIndex}
           activeTrip={activeGoTrip ?? previewTrip}
           liveVehicles={liveVehicles}
           showVehicleMarkers={settings.showVehicleMarkers}
-          onMapCenterChanged={handleMapCenterChanged}
+          bottomPaddingFraction={previewTrip ? 0.63 : 0.45}
+          onViewportChange={handleViewportChange}
           onSelectStop={setSelectedStopIndex}
         />
 
@@ -370,7 +437,11 @@ export function App() {
               onClick={() => setIsSettingsOpen(true)}
             >
               <span className="city-pill-dot" />
-              <span>{activePreset?.name ?? 'Autour de moi'}</span>
+              <span>
+                {isExploringMovedMap
+                  ? 'Zone explorée'
+                  : activePreset?.name ?? 'Autour de moi'}
+              </span>
             </button>
 
             <button
@@ -384,7 +455,18 @@ export function App() {
           </div>
         )}
 
-        {isExploringMovedMap && !selectedLine && !activeGoTrip && (
+        {!activeGoTrip && !selectedLine && !isPlannerOpen && (
+          <>
+            {isLoadingOsm && (
+              <div className="map-status-pill">Recherche des bus autour...</div>
+            )}
+            {!isLoadingOsm && mapZoom < 12 && (
+              <div className="map-status-pill">Zoomez pour voir les bus dans cette zone</div>
+            )}
+          </>
+        )}
+
+        {isExploringMovedMap && !selectedLine && !activeGoTrip && !isPlannerOpen && (
           <button
             type="button"
             className="recenter-btn"

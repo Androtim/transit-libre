@@ -3,6 +3,8 @@ import L from 'leaflet';
 import {
   LatLng,
   LiveVehicle,
+  MapBounds,
+  Stop,
   ThemeMode,
   TransitLine,
   TripItinerary
@@ -14,13 +16,16 @@ interface TransitMapProps {
   userGps: LatLng | null;
   isExploringMovedMap: boolean;
   themeMode: ThemeMode;
+  allLines: TransitLine[];
+  visibleStops: Stop[];
   selectedLine: TransitLine | null;
   selectedDirection: 0 | 1;
   selectedStopIndex: number;
   activeTrip: TripItinerary | null;
   liveVehicles: LiveVehicle[];
   showVehicleMarkers: boolean;
-  onMapCenterChanged: (newCenter: LatLng) => void;
+  bottomPaddingFraction?: number;
+  onViewportChange: (center: LatLng, bounds: MapBounds, zoom: number) => void;
   onSelectStop: (stopIndex: number) => void;
 }
 
@@ -31,26 +36,31 @@ export function TransitMap({
   userGps,
   isExploringMovedMap,
   themeMode,
+  allLines,
+  visibleStops,
   selectedLine,
   selectedDirection,
   selectedStopIndex,
   activeTrip,
   liveVehicles,
   showVehicleMarkers,
-  onMapCenterChanged,
+  bottomPaddingFraction = 0.62,
+  onViewportChange,
   onSelectStop
 }: TransitMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const contextLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const stopsLayerRef = useRef<L.LayerGroup | null>(null);
   const userMarkerRef = useRef<L.Marker | null>(null);
   const targetPinRef = useRef<L.Marker | null>(null);
   const vehicleMarkersRef = useRef<Map<string, L.Marker>>(new Map());
   const programmaticMoveRef = useRef(false);
-  const onMapCenterChangedRef = useRef(onMapCenterChanged);
-  onMapCenterChangedRef.current = onMapCenterChanged;
+
+  const onViewportChangeRef = useRef(onViewportChange);
+  onViewportChangeRef.current = onViewportChange;
 
   const onSelectStopRef = useRef(onSelectStop);
   onSelectStopRef.current = onSelectStop;
@@ -70,29 +80,49 @@ export function TransitMap({
       maxZoom: 19
     }).addTo(map);
 
+    contextLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
     stopsLayerRef.current = L.layerGroup().addTo(map);
+
+    const emitViewport = () => {
+      const c = map.getCenter();
+      const b = map.getBounds();
+      onViewportChangeRef.current(
+        { lat: c.lat, lng: c.lng },
+        {
+          south: b.getSouth(),
+          west: b.getWest(),
+          north: b.getNorth(),
+          east: b.getEast()
+        },
+        map.getZoom()
+      );
+    };
 
     map.on('moveend', () => {
       if (programmaticMoveRef.current) {
         programmaticMoveRef.current = false;
         return;
       }
-      const c = map.getCenter();
-      onMapCenterChangedRef.current({ lat: c.lat, lng: c.lng });
+      emitViewport();
     });
 
     mapRef.current = map;
     tileLayerRef.current = tileLayer;
 
+    // Emit initial viewport once map is sized
+    const initTimer = setTimeout(() => {
+      if (mapRef.current) emitViewport();
+    }, 120);
+
     return () => {
+      clearTimeout(initTimer);
       map.remove();
       mapRef.current = null;
       vehicleMarkersRef.current.clear();
     };
   }, []);
 
-  // Keep themeMode referenced for map styling
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -105,9 +135,9 @@ export function TransitMap({
     if (!map) return;
     const current = map.getCenter();
     const dist = Math.hypot(current.lat - center.lat, current.lng - center.lng);
-    if (dist > 0.0004) {
+    if (dist > 0.0005) {
       programmaticMoveRef.current = true;
-      map.setView([center.lat, center.lng], map.getZoom(), { animate: true });
+      map.setView([center.lat, center.lng], map.getZoom(), { animate: false });
     }
   }, [center.lat, center.lng]);
 
@@ -159,6 +189,42 @@ export function TransitMap({
     }
   }, [isExploringMovedMap, center.lat, center.lng, selectedLine, activeTrip]);
 
+  // Render subtle nearby transit lines + bus stops when exploring
+  useEffect(() => {
+    const map = mapRef.current;
+    const contextLayer = contextLayerRef.current;
+    if (!map || !contextLayer) return;
+
+    contextLayer.clearLayers();
+    if (selectedLine || activeTrip) return;
+
+    for (const line of allLines.slice(0, 10)) {
+      const dir = line.directions[0];
+      if (dir.polyline.length < 2) continue;
+      L.polyline(
+        dir.polyline.map((p) => [p.lat, p.lng] as L.LatLngExpression),
+        {
+          color: line.color,
+          weight: 3,
+          opacity: 0.3
+        }
+      ).addTo(contextLayer);
+    }
+
+    if (map.getZoom() >= 14) {
+      for (const stop of visibleStops.slice(0, 120)) {
+        const dot = L.circleMarker([stop.lat, stop.lng], {
+          radius: 4.5,
+          color: '#2f9744',
+          weight: 2,
+          fillColor: '#ffffff',
+          fillOpacity: 1
+        }).addTo(contextLayer);
+        dot.bindTooltip(stop.name, { direction: 'top', offset: [0, -5] });
+      }
+    }
+  }, [allLines, visibleStops, selectedLine, activeTrip, center.lat, center.lng]);
+
   // Draw selected line or active trip polyline & stops
   useEffect(() => {
     const map = mapRef.current;
@@ -178,20 +244,53 @@ export function TransitMap({
           L.polyline(latLngs, {
             color: '#6b7280',
             weight: 5,
-            dashArray: '8, 10',
-            opacity: 0.9
+            dashArray: '6, 8',
+            opacity: 0.92
+          }).addTo(routeLayer);
+        } else if (leg.type === 'bike') {
+          L.polyline(latLngs, { color: '#ffffff', weight: 8, opacity: 0.9 }).addTo(routeLayer);
+          L.polyline(latLngs, {
+            color: '#0ea5e9',
+            weight: 5,
+            dashArray: '10, 6',
+            opacity: 0.98
           }).addTo(routeLayer);
         } else {
           const color = leg.line?.color || '#44b65b';
-          L.polyline(latLngs, { color: '#ffffff', weight: 9, opacity: 0.9 }).addTo(routeLayer);
+          L.polyline(latLngs, { color: '#ffffff', weight: 9, opacity: 0.92 }).addTo(routeLayer);
           L.polyline(latLngs, { color, weight: 5.5, opacity: 1 }).addTo(routeLayer);
         }
       }
+
       if (allPoints.length >= 2) {
+        const startPt = allPoints[0];
+        const endPt = allPoints[allPoints.length - 1];
+
+        L.circleMarker(startPt, {
+          radius: 7,
+          color: '#ffffff',
+          weight: 3,
+          fillColor: '#22c55e',
+          fillOpacity: 1
+        })
+          .bindTooltip('Départ', { direction: 'top' })
+          .addTo(stopsLayer);
+
+        L.circleMarker(endPt, {
+          radius: 8,
+          color: '#ffffff',
+          weight: 3,
+          fillColor: '#ef4444',
+          fillOpacity: 1
+        })
+          .bindTooltip('Arrivée', { direction: 'top' })
+          .addTo(stopsLayer);
+
         programmaticMoveRef.current = true;
+        const mapHeight = map.getSize().y || 600;
         map.fitBounds(L.latLngBounds(allPoints), {
-          paddingTopLeft: [28, 90],
-          paddingBottomRight: [28, 180]
+          paddingTopLeft: [24, 52],
+          paddingBottomRight: [24, Math.round(mapHeight * bottomPaddingFraction)]
         });
       }
       return;
@@ -236,7 +335,7 @@ export function TransitMap({
         });
       }
     }
-  }, [selectedLine, selectedDirection, selectedStopIndex, activeTrip]);
+  }, [selectedLine, selectedDirection, selectedStopIndex, activeTrip, bottomPaddingFraction]);
 
   // Update live vehicle markers smoothly
   useEffect(() => {
