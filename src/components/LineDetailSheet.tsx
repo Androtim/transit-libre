@@ -156,9 +156,11 @@ export function LineDetailSheet({
         </button>
       </div>
 
-      <div className="detail-tabs">
+      <div className="detail-tabs" role="tablist" aria-label="Vues de la ligne">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'stops'}
           className={`detail-tab ${tab === 'stops' ? 'is-active' : ''}`}
           onClick={() => setTab('stops')}
         >
@@ -166,6 +168,8 @@ export function LineDetailSheet({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'schedule'}
           className={`detail-tab ${tab === 'schedule' ? 'is-active' : ''}`}
           onClick={() => setTab('schedule')}
         >
@@ -246,6 +250,7 @@ export function LineDetailSheet({
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={dayType === id}
                   className={`filter-pill ${dayType === id ? 'is-active' : ''}`}
                   onClick={() => setDayType(id)}
                 >

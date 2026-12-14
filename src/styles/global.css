@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --accent: #44b65b;
   --accent-dark: #2f9744;
   --accent-soft: rgba(68, 182, 91, 0.14);
@@ -16,6 +17,7 @@
 }
 
 [data-theme='dark'] {
+  color-scheme: dark;
   --bg: #0f172a;
   --surface: #1e293b;
   --surface-elevated: #273449;
@@ -28,6 +30,7 @@
 }
 
 [data-theme='oled'] {
+  color-scheme: dark;
   --bg: #000000;
   --surface: #0b0b0c;
   --surface-elevated: #141416;
@@ -152,6 +155,10 @@ input {
   .desktop-mode-toggle:hover {
     background: rgba(15, 23, 42, 0.96);
   }
+  .app-outer.is-fullscreen .desktop-mode-toggle {
+    top: max(14px, env(safe-area-inset-top));
+    right: 66px;
+  }
 }
 
 /* Map Layer */
@@ -166,6 +173,27 @@ input {
   height: 100%;
   background: #e5e7eb;
   font-family: var(--font-sans);
+}
+
+.leaflet-bottom.leaflet-right {
+  top: calc(max(12px, env(safe-area-inset-top)) + 48px);
+  bottom: auto;
+  right: 12px;
+}
+
+.leaflet-control-attribution {
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10px;
+  background: rgba(255, 255, 255, 0.78) !important;
+  color: #374151 !important;
+  backdrop-filter: blur(4px);
+}
+
+[data-theme='dark'] .leaflet-control-attribution,
+[data-theme='oled'] .leaflet-control-attribution {
+  background: rgba(15, 23, 42, 0.78) !important;
+  color: #cbd5e1 !important;
 }
 
 [data-theme='dark'] .leaflet-tile-pane,
@@ -388,6 +416,8 @@ input {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-bottom: max(20px, env(safe-area-inset-bottom));
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
 
 /* Signature Transit Line Card */
@@ -436,6 +466,12 @@ input {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.line-card-header > svg {
+  flex-shrink: 0;
 }
 
 .line-card-short {
@@ -443,6 +479,7 @@ input {
   font-weight: 900;
   letter-spacing: -0.03em;
   line-height: 1;
+  flex-shrink: 0;
 }
 
 .line-card-dir-btn {
@@ -456,8 +493,14 @@ input {
   padding: 4px 8px;
   font-size: 12px;
   font-weight: 700;
+  min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   cursor: pointer;
+}
+
+.line-card-dir-btn > svg {
+  flex-shrink: 0;
 }
 
 .line-card-dir-text {
@@ -660,6 +703,8 @@ input {
   overflow-x: auto;
   scrollbar-width: none;
   flex: 1;
+  min-width: 0;
+  padding-right: 4px;
 }
 
 .detail-dep-chips::-webkit-scrollbar {
@@ -748,6 +793,8 @@ input {
   flex: 1;
   overflow-y: auto;
   padding: 12px 16px 24px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
 
 /* Stop Timeline */
@@ -891,6 +938,8 @@ input {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
 
 .modal-scroll > * {
@@ -928,6 +977,7 @@ input {
 }
 
 .itinerary-card {
+  position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -935,7 +985,22 @@ input {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.itinerary-card-overlay-btn {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border: none;
+  background: transparent;
+  border-radius: 16px;
+  padding: 0;
   cursor: pointer;
+}
+
+.itinerary-card .go-pill-btn {
+  position: relative;
+  z-index: 2;
 }
 
 .itinerary-card.is-selected {
