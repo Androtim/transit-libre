@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowLeftRight, Star } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, Clock, Star } from 'lucide-react';
 import { Departure, TransitLine } from '../types/transit';
 import { formatWalkTime, getContrastTextColor } from '../utils/geo';
 import { LiveRadarIcon, ModeIcon } from './ModeIcon';
@@ -34,19 +34,17 @@ export function LineCard({
   const secondaryDeps = departures.slice(1, 3);
 
   return (
-    <div
+    <article
       className="line-card"
       style={{ backgroundColor: line.color, color: textColor }}
-      onClick={onSelect}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          onSelect();
-        }
-      }}
     >
+      <button
+        type="button"
+        className="line-card-overlay-btn"
+        onClick={onSelect}
+        aria-label={`Voir les détails de la ligne ${line.shortName} vers ${dir.headsign}`}
+      />
+
       <div className="line-card-left">
         <div className="line-card-header">
           <ModeIcon mode={line.mode} size={18} />
@@ -54,11 +52,9 @@ export function LineCard({
           <button
             type="button"
             className="line-card-dir-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSwapDirection();
-            }}
+            onClick={onSwapDirection}
             title="Changer de direction"
+            aria-label={`Changer la direction de la ligne ${line.shortName}`}
           >
             <ArrowLeftRight size={12} strokeWidth={2.5} />
             <span className="line-card-dir-text">→ {dir.headsign}</span>
@@ -79,14 +75,28 @@ export function LineCard({
 
       <div className="line-card-right">
         <div className="line-card-top-actions">
-          {nextDep?.isRealTime && <LiveRadarIcon size={14} />}
+          {nextDep?.source === 'realtime' ? (
+            <LiveRadarIcon size={14} />
+          ) : nextDep ? (
+            <span
+              title="Horaire estimé"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 3,
+                fontSize: 10,
+                fontWeight: 700,
+                opacity: 0.85
+              }}
+            >
+              <Clock size={11} />
+              Estimé
+            </span>
+          ) : null}
           <button
             type="button"
             className="line-fav-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleFavorite();
-            }}
+            onClick={onToggleFavorite}
             aria-label={isFavorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
           >
             <Star
@@ -110,6 +120,6 @@ export function LineCard({
             : 'Fin de service'}
         </div>
       </div>
-    </div>
+    </article>
   );
 }

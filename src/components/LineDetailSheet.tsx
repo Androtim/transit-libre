@@ -3,10 +3,11 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
+  Clock,
   Navigation,
   Star
 } from 'lucide-react';
-import { getFullDaySchedule, getUpcomingDepartures } from '../services/scheduleEngine';
+import { getScheduleProvider } from '../services/scheduleProvider';
 import { LiveVehicle, TransitLine } from '../types/transit';
 import { formatClockTime, getContrastTextColor } from '../utils/geo';
 import { LiveRadarIcon, ModeIcon } from './ModeIcon';
@@ -44,11 +45,12 @@ export function LineDetailSheet({
   const [tab, setTab] = useState<DetailTab>('stops');
   const [dayType, setDayType] = useState<DayType>('today');
 
+  const provider = getScheduleProvider();
   const dir = line.directions[directionIndex];
   const safeStopIndex = Math.min(selectedStopIndex, Math.max(0, dir.stops.length - 1));
   const textColor = getContrastTextColor(line.color);
-  const departures = getUpcomingDepartures(line, directionIndex, safeStopIndex, now, 6);
-  const fullSchedule = getFullDaySchedule(line, directionIndex, safeStopIndex, dayType);
+  const departures = provider.getUpcomingDepartures(line, directionIndex, safeStopIndex, now, 6);
+  const fullSchedule = provider.getFullDaySchedule(line, directionIndex, safeStopIndex, dayType);
 
   const lineVehicles = liveVehicles.filter(
     (v) => v.lineId === line.id && v.directionIndex === directionIndex
@@ -136,7 +138,11 @@ export function LineDetailSheet({
           {departures.slice(0, 5).map((dep, idx) => (
             <div key={dep.tripId} className={`dep-chip ${idx === 0 ? 'is-next' : ''}`}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-                {dep.isRealTime && <LiveRadarIcon size={11} />}
+                {dep.source === 'realtime' ? (
+                  <LiveRadarIcon size={11} />
+                ) : (
+                  <Clock size={10} style={{ opacity: 0.75 }} />
+                )}
                 <span className="dep-chip-min">{dep.minutesAway}m</span>
               </div>
               <span className="dep-chip-time">{formatClockTime(dep.estimatedTime)}</span>
@@ -185,11 +191,17 @@ export function LineDetailSheet({
               const vehicleHere = lineVehicles.find((v) => v.nextStopIndex === idx);
 
               return (
-                <div
+                <button
+                  type="button"
                   key={stop.id}
                   className={`stop-row ${isSelected ? 'is-selected' : ''}`}
                   style={{
                     opacity: isPassed ? 0.55 : 1,
+                    border: 'none',
+                    background: isSelected ? 'var(--accent-soft)' : 'transparent',
+                    color: 'inherit',
+                    width: '100%',
+                    textAlign: 'left',
                     ['--line-color' as string]: line.color
                   }}
                   onClick={() => onSelectStop(idx)}
@@ -216,7 +228,7 @@ export function LineDetailSheet({
                     )}
                   </div>
                   <div className="stop-eta">{eta}</div>
-                </div>
+                </button>
               );
             })}
           </div>

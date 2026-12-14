@@ -12,7 +12,9 @@ import {
   fetchOsmTransitInBounds,
   fetchOsmTransitLines
 } from './services/osmService';
-import { getLiveVehicles, getUpcomingDepartures } from './services/scheduleEngine';
+import { getLiveVehicles } from './services/scheduleEngine';
+import { getScheduleProvider } from './services/scheduleProvider';
+import { applyAppIconToDocument } from './utils/appIcon';
 import {
   LatLng,
   MapBounds,
@@ -88,8 +90,19 @@ export function App() {
 
   const viewportDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportAbortRef = useRef<AbortController | null>(null);
+  const hybridAbortRef = useRef<AbortController | null>(null);
 
-  // Save settings to localStorage and sync document theme attributes
+  useEffect(() => {
+    return () => {
+      if (viewportDebounceRef.current) {
+        clearTimeout(viewportDebounceRef.current);
+      }
+      viewportAbortRef.current?.abort();
+      hybridAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Save settings to localStorage and sync document theme & app icon attributes
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
@@ -98,6 +111,7 @@ export function App() {
     }
     document.documentElement.setAttribute('data-theme', settings.themeMode);
     document.documentElement.setAttribute('data-accent', settings.accentTheme);
+    applyAppIconToDocument(settings.appIcon);
   }, [settings]);
 
   // 1s vehicle tick & 15s departure countdown tick
@@ -156,22 +170,39 @@ export function App() {
 
   const loadHybridLines = useCallback(
     async (center: LatLng, fallbackCityId?: string) => {
+      if (viewportDebounceRef.current) {
+        clearTimeout(viewportDebounceRef.current);
+        viewportDebounceRef.current = null;
+      }
+      viewportAbortRef.current?.abort();
+      hybridAbortRef.current?.abort();
+
+      const controller = new AbortController();
+      hybridAbortRef.current = controller;
+
       setIsLoadingOsm(true);
       try {
         const { lines: osmLines, stops: osmStops } = await fetchOsmTransitLines(
           center,
-          settings.searchRadiusMeters
+          settings.searchRadiusMeters,
+          controller.signal
         );
+        if (controller.signal.aborted) return;
         applyOsmResultOrFallback(osmLines, osmStops, center, fallbackCityId);
       } finally {
-        setIsLoadingOsm(false);
+        if (!controller.signal.aborted) {
+          setIsLoadingOsm(false);
+        }
       }
     },
     [settings.searchRadiusMeters, applyOsmResultOrFallback]
   );
 
   // Initial geolocation attempt + background OSM load
+  const initialLoadDoneRef = useRef(false);
   useEffect(() => {
+    if (initialLoadDoneRef.current) return;
+    initialLoadDoneRef.current = true;
     if ('geolocation' in navigator) {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
@@ -187,9 +218,11 @@ export function App() {
         { enableHighAccuracy: false, timeout: 4500, maximumAge: 60000 }
       );
     } else {
-      loadHybridLines(PRESET_CITIES[0].center, PRESET_CITIES[0].id);
+      queueMicrotask(() => {
+        loadHybridLines(PRESET_CITIES[0].center, PRESET_CITIES[0].id);
+      });
     }
-  }, []);
+  }, [loadHybridLines]);
 
   const handleUseGps = () => {
     if (!('geolocation' in navigator)) return;
@@ -243,6 +276,7 @@ export function App() {
       if (zoom < 12) return;
 
       viewportDebounceRef.current = setTimeout(async () => {
+        hybridAbortRef.current?.abort();
         viewportAbortRef.current?.abort();
         const controller = new AbortController();
         viewportAbortRef.current = controller;
@@ -293,7 +327,13 @@ export function App() {
         const nearest = findNearestStop(dir.stops, mapCenter);
         if (!nearest) return null;
 
-        const departures = getUpcomingDepartures(line, dirIdx, nearest.index, now, 4);
+        const departures = getScheduleProvider().getUpcomingDepartures(
+          line,
+          dirIdx,
+          nearest.index,
+          now,
+          4
+        );
         const isFavorite = settings.favoriteLineIds.includes(line.id);
 
         return {
@@ -372,7 +412,13 @@ export function App() {
     const dir = selectedLine.directions[selectedDirection];
     const stop = dir.stops[selectedStopIndex] ?? dir.stops[0];
     const endStop = dir.stops[dir.stops.length - 1];
-    const deps = getUpcomingDepartures(selectedLine, selectedDirection, selectedStopIndex, now, 1);
+    const deps = getScheduleProvider().getUpcomingDepartures(
+      selectedLine,
+      selectedDirection,
+      selectedStopIndex,
+      now,
+      1
+    );
     const depTime = deps[0]?.estimatedTime ?? now;
     const stopsRemaining = Math.max(1, dir.stops.length - 1 - selectedStopIndex);
     const rideMin = Math.max(3, Math.round(stopsRemaining * 1.8));
@@ -561,6 +607,7 @@ export function App() {
 
         {activeGoTrip && (
           <GoNavigationOverlay
+            key={activeGoTrip.id}
             trip={activeGoTrip}
             onStopGo={() => {
               setActiveGoTrip(null);
@@ -592,6 +639,7 @@ export function App() {
           <SettingsModal
             settings={settings}
             currentCenter={mapCenter}
+            activeCityName={activePreset?.name ?? 'Aix-en-Provence'}
             lines={lines}
             onUpdateSettings={(patch) =>
               setSettings((prev) => ({ ...prev, ...patch }))

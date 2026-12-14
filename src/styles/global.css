@@ -399,9 +399,24 @@ input {
   justify-content: space-between;
   gap: 12px;
   border-bottom: 1px solid rgba(0, 0, 0, 0.14);
-  cursor: pointer;
   position: relative;
   transition: filter 0.12s ease;
+}
+
+.line-card-overlay-btn {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.line-card-dir-btn,
+.line-fav-btn {
+  position: relative;
+  z-index: 2;
 }
 
 .line-card:active {

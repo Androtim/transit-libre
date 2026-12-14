@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -54,40 +54,50 @@ export function TripPlannerModal({
   const [itineraries, setItineraries] = useState<TripItinerary[]>([]);
   const [isPlanning, setIsPlanning] = useState(false);
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
+  const onPreviewTripRef = useRef(onPreviewTrip);
+  useEffect(() => {
+    onPreviewTripRef.current = onPreviewTrip;
+  });
+
+  const shouldShowSuggestions = (() => {
+    const q = activeField === 'origin' ? originText : destText;
+    return (
+      Boolean(q) &&
+      q !== 'Ma position actuelle' &&
+      q.trim().length >= 2 &&
+      !(activeField === 'dest' && destCoords !== null)
+    );
+  })();
 
   // Autocomplete search
   useEffect(() => {
+    if (!shouldShowSuggestions) return;
     const q = activeField === 'origin' ? originText : destText;
-    if (
-      !q ||
-      q === 'Ma position actuelle' ||
-      q.trim().length < 2 ||
-      (activeField === 'dest' && destCoords !== null)
-    ) {
-      setSuggestions([]);
-      return;
-    }
 
+    let cancelled = false;
     const timer = setTimeout(() => {
       geocodeSearch(q, currentCenter, lines).then((res) => {
-        setSuggestions(res);
+        if (!cancelled) setSuggestions(res);
       });
     }, 220);
 
-    return () => clearTimeout(timer);
-  }, [originText, destText, activeField, destCoords, currentCenter, lines]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [shouldShowSuggestions, originText, destText, activeField, currentCenter, lines]);
 
   // Compute itineraries whenever origin & destination are set
   useEffect(() => {
     if (!destCoords) {
-      setItineraries([]);
-      setIsPlanning(false);
-      onPreviewTrip(null);
+      onPreviewTripRef.current(null);
       return;
     }
 
     let cancelled = false;
-    setIsPlanning(true);
+    queueMicrotask(() => {
+      if (!cancelled) setIsPlanning(true);
+    });
     planTripsAsync(
       originCoords,
       originText || 'Départ',
@@ -102,9 +112,9 @@ export function TripPlannerModal({
         setItineraries(results);
         if (results.length > 0) {
           setSelectedTripId(results[0].id);
-          onPreviewTrip(results[0]);
+          onPreviewTripRef.current(results[0]);
         } else {
-          onPreviewTrip(null);
+          onPreviewTripRef.current(null);
         }
       })
       .finally(() => {
@@ -115,6 +125,8 @@ export function TripPlannerModal({
       cancelled = true;
     };
   }, [originCoords, destCoords, originText, destText, lines, settings]);
+
+  const displayedSuggestions = shouldShowSuggestions ? suggestions : [];
 
   const handleSelectSuggestion = (item: GeocodeResult) => {
     if (activeField === 'origin') {
@@ -164,11 +176,17 @@ export function TripPlannerModal({
             <ArrowLeft size={17} />
           </button>
 
-          <div
+          <button
+            type="button"
             style={{
               flex: 1,
               minWidth: 0,
-              cursor: 'pointer'
+              cursor: 'pointer',
+              border: 'none',
+              background: 'transparent',
+              color: 'inherit',
+              textAlign: 'left',
+              padding: 0
             }}
             onClick={() => {
               setDestCoords(null);
@@ -199,7 +217,7 @@ export function TripPlannerModal({
             >
               Vers : {destText}
             </div>
-          </div>
+          </button>
 
           <button
             type="button"
@@ -253,9 +271,11 @@ export function TripPlannerModal({
               {itineraries.map((trip) => {
                 const isSelected = trip.id === selectedTripId;
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={trip.id}
                     className={`itinerary-card ${isSelected ? 'is-selected' : ''}`}
+                    style={{ textAlign: 'left', width: '100%', color: 'inherit' }}
                     onClick={() => {
                       setSelectedTripId(trip.id);
                       onPreviewTrip(trip);
@@ -416,21 +436,29 @@ export function TripPlannerModal({
                             {trip.co2SavedGrams} g CO₂ économisés
                           </span>
 
-                          <button
-                            type="button"
+                          <span
+                            role="button"
+                            tabIndex={0}
                             className="go-pill-btn"
                             onClick={(e) => {
                               e.stopPropagation();
                               onStartGo(trip);
                             }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onStartGo(trip);
+                              }
+                            }}
                           >
                             <Navigation size={15} fill="currentColor" />
                             GO
-                          </button>
+                          </span>
                         </div>
                       </div>
                     )}
-                  </div>
+                  </button>
                 );
               })}
             </>
@@ -487,6 +515,8 @@ export function TripPlannerModal({
             type="button"
             className="modal-close-btn"
             onClick={handleSwap}
+            disabled={!destCoords}
+            style={{ opacity: destCoords ? 1 : 0.45 }}
             title="Inverser départ et arrivée"
           >
             <ArrowUpDown size={16} />
@@ -537,13 +567,21 @@ export function TripPlannerModal({
           ))}
         </div>
 
-        {suggestions.length > 0 && (
+        {displayedSuggestions.length > 0 && (
           <div className="settings-group">
-            {suggestions.map((item) => (
-              <div
+            {displayedSuggestions.map((item) => (
+              <button
+                type="button"
                 key={item.id}
                 className="settings-row"
-                style={{ cursor: 'pointer' }}
+                style={{
+                  width: '100%',
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  textAlign: 'left'
+                }}
                 onClick={() => handleSelectSuggestion(item)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -555,7 +593,7 @@ export function TripPlannerModal({
                     </div>
                   </div>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         )}

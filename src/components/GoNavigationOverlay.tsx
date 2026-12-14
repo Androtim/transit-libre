@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, BellOff, ChevronRight, Flag, Navigation, X } from 'lucide-react';
 import { TripItinerary } from '../types/transit';
-import { formatClockTime, formatDistance } from '../utils/geo';
+import { formatClockTime, formatDistance, haversineDistance } from '../utils/geo';
 
 interface GoNavigationOverlayProps {
   trip: TripItinerary;
@@ -11,9 +11,66 @@ interface GoNavigationOverlayProps {
 export function GoNavigationOverlay({ trip, onStopGo }: GoNavigationOverlayProps) {
   const [legIndex, setLegIndex] = useState(0);
   const [alertsEnabled, setAlertsEnabled] = useState(true);
+  const [gpsDistanceMeters, setGpsDistanceMeters] = useState<number | null>(null);
+  const [alertBannerText, setAlertBannerText] = useState<string | null>(null);
+  const alertedLegsRef = useRef<Set<number>>(new Set());
 
   const safeIndex = Math.min(legIndex, Math.max(0, trip.legs.length - 1));
   const currentLeg = trip.legs[safeIndex];
+  const targetPoint = currentLeg?.polyline[currentLeg.polyline.length - 1] ?? null;
+
+  const triggerDescentAlert = useCallback(
+    (stopName: string) => {
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate([250, 120, 250, 120, 400]);
+      }
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        try {
+          new Notification('Transit — Préparez-vous à descendre !', {
+            body: `Vous approchez de ${stopName}`
+          });
+        } catch {
+          // Ignore Notification constructor errors in restricted webviews
+        }
+      }
+      setAlertBannerText(`Approche de ${stopName} : préparez-vous à descendre !`);
+    },
+    []
+  );
+
+  // Watch GPS position when descent alerts are enabled
+  useEffect(() => {
+    if (!alertsEnabled || !targetPoint || !('geolocation' in navigator)) {
+      return;
+    }
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const dist = Math.round(
+          haversineDistance(
+            { lat: pos.coords.latitude, lng: pos.coords.longitude },
+            targetPoint
+          )
+        );
+        setGpsDistanceMeters(dist);
+        if (dist <= 250 && !alertedLegsRef.current.has(safeIndex) && currentLeg) {
+          alertedLegsRef.current.add(safeIndex);
+          triggerDescentAlert(currentLeg.toName);
+        }
+      },
+      () => {
+        setGpsDistanceMeters(null);
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [alertsEnabled, targetPoint, safeIndex, currentLeg, triggerDescentAlert]);
+
+  if (trip.legs.length === 0 || !currentLeg) return null;
+
   const isLastLeg = safeIndex >= trip.legs.length - 1;
 
   const instructionTitle =
@@ -26,9 +83,22 @@ export function GoNavigationOverlay({ trip, onStopGo }: GoNavigationOverlayProps
   const instructionSubtitle =
     currentLeg.type === 'walk' || currentLeg.type === 'bike'
       ? `${currentLeg.durationMin} min • ${formatDistance(currentLeg.distanceMeters)}`
-      : `${currentLeg.stopsCount ?? 1} arrêts • Descente prévue à ${
+      : `${currentLeg.stopsCount ?? 1} arrêt${(currentLeg.stopsCount ?? 1) > 1 ? 's' : ''} • Descente prévue à ${
           currentLeg.arrivalTime ? formatClockTime(currentLeg.arrivalTime) : '--:--'
         }`;
+
+  const handleToggleAlerts = () => {
+    const next = !alertsEnabled;
+    setAlertsEnabled(next);
+    if (next && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {
+        // Ignore permission errors
+      });
+    }
+    if (!next) {
+      setAlertBannerText(null);
+    }
+  };
 
   return (
     <>
@@ -55,7 +125,43 @@ export function GoNavigationOverlay({ trip, onStopGo }: GoNavigationOverlayProps
         </div>
         <div style={{ fontSize: 13, fontWeight: 600, opacity: 0.92 }}>
           {instructionSubtitle}
+          {alertsEnabled && gpsDistanceMeters !== null && (
+            <span> • GPS actif : à {formatDistance(gpsDistanceMeters)}</span>
+          )}
         </div>
+
+        {alertBannerText && (
+          <div
+            style={{
+              marginTop: 4,
+              background: 'rgba(0, 0, 0, 0.25)',
+              padding: '8px 10px',
+              borderRadius: 10,
+              fontSize: 12.5,
+              fontWeight: 800,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8
+            }}
+          >
+            <span>🔔 {alertBannerText}</span>
+            <button
+              type="button"
+              onClick={() => setAlertBannerText(null)}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: '#ffffff',
+                cursor: 'pointer',
+                padding: 2
+              }}
+              aria-label="Fermer l’alerte"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="go-bottom-card">
@@ -64,22 +170,34 @@ export function GoNavigationOverlay({ trip, onStopGo }: GoNavigationOverlayProps
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            gap: 8
+            gap: 6,
+            flexWrap: 'wrap'
           }}
         >
           <button
             type="button"
             className={`filter-pill ${alertsEnabled ? 'is-active' : ''}`}
-            onClick={() => setAlertsEnabled((v) => !v)}
+            onClick={handleToggleAlerts}
           >
             {alertsEnabled ? <Bell size={13} /> : <BellOff size={13} />}
             {alertsEnabled ? 'Alerte descente activée' : 'Alerte coupée'}
           </button>
 
+          {alertsEnabled && (
+            <button
+              type="button"
+              className="filter-pill"
+              onClick={() => triggerDescentAlert(currentLeg.toName)}
+            >
+              Tester l’alerte
+            </button>
+          )}
+
           <button
             type="button"
             className="filter-pill"
             onClick={() => {
+              setAlertBannerText(null);
               if (!isLastLeg) setLegIndex((i) => i + 1);
               else onStopGo();
             }}

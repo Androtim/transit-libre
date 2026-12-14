@@ -312,10 +312,12 @@ export async function fetchOsmTransitInBounds(
     // Ignore storage read errors
   }
 
-  let { status, elements } = await fetchMapJsonBbox(center, 0.0028, 0.0038, signal);
-  if (status === 400 && !signal?.aborted) {
+  const initial = await fetchMapJsonBbox(center, 0.0028, 0.0038, signal);
+  let elements = initial.elements;
+  if (initial.status === 400 && !signal?.aborted) {
     // Area too dense (>50k nodes): retry with tighter bbox
-    ({ elements } = await fetchMapJsonBbox(center, 0.0016, 0.0022, signal));
+    const tighter = await fetchMapJsonBbox(center, 0.0016, 0.0022, signal);
+    elements = tighter.elements;
   }
 
   if (elements.length === 0 || signal?.aborted) {
@@ -428,6 +430,28 @@ export async function fetchOsmTransitInBounds(
     const payload = { timestamp: Date.now(), ...result };
     memoryCache.set(cacheKey, payload);
     try {
+      // Prune expired entries and cap cached zones to 15 to respect localStorage quota
+      const entries: Array<{ key: string; ts: number }> = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith('transit_osm06_')) continue;
+        try {
+          const item = JSON.parse(localStorage.getItem(k) || '{}') as { timestamp?: number };
+          if (!item.timestamp || Date.now() - item.timestamp >= CACHE_TTL_MS) {
+            localStorage.removeItem(k);
+          } else {
+            entries.push({ key: k, ts: item.timestamp });
+          }
+        } catch {
+          localStorage.removeItem(k);
+        }
+      }
+      if (entries.length >= 15) {
+        entries.sort((a, b) => a.ts - b.ts);
+        for (const old of entries.slice(0, entries.length - 14)) {
+          localStorage.removeItem(old.key);
+        }
+      }
       localStorage.setItem(localKey, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors

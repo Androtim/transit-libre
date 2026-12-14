@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   LatLng,
@@ -31,6 +31,19 @@ interface TransitMapProps {
 
 const OSM_TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeHexColor(color: string): string {
+  return /^#[0-9A-Fa-f]{3,6}$/.test(color) ? color : '#44B65B';
+}
+
 export function TransitMap({
   center,
   userGps,
@@ -58,26 +71,33 @@ export function TransitMap({
   const targetPinRef = useRef<L.Marker | null>(null);
   const vehicleMarkersRef = useRef<Map<string, L.Marker>>(new Map());
   const programmaticMoveRef = useRef(false);
+  const [currentZoom, setCurrentZoom] = useState(15);
+
+  const initialCenterRef = useRef(center);
 
   const onViewportChangeRef = useRef(onViewportChange);
-  onViewportChangeRef.current = onViewportChange;
-
   const onSelectStopRef = useRef(onSelectStop);
-  onSelectStopRef.current = onSelectStop;
+  useEffect(() => {
+    onViewportChangeRef.current = onViewportChange;
+    onSelectStopRef.current = onSelectStop;
+  });
 
   // Initialize Leaflet map once
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
+    const vehicleMarkers = vehicleMarkersRef.current;
 
     const map = L.map(containerRef.current, {
-      center: [center.lat, center.lng],
+      center: [initialCenterRef.current.lat, initialCenterRef.current.lng],
       zoom: 15,
       zoomControl: false,
-      attributionControl: false
+      attributionControl: true
     });
+    map.attributionControl?.setPrefix(false);
 
     const tileLayer = L.tileLayer(OSM_TILES, {
-      maxZoom: 19
+      maxZoom: 19,
+      attribution: '© OpenStreetMap'
     }).addTo(map);
 
     contextLayerRef.current = L.layerGroup().addTo(map);
@@ -100,12 +120,23 @@ export function TransitMap({
     };
 
     map.on('moveend', () => {
+      setCurrentZoom(map.getZoom());
       if (programmaticMoveRef.current) {
         programmaticMoveRef.current = false;
         return;
       }
       emitViewport();
     });
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            map.invalidateSize();
+          })
+        : null;
+    if (resizeObserver && containerRef.current) {
+      resizeObserver.observe(containerRef.current);
+    }
 
     mapRef.current = map;
     tileLayerRef.current = tileLayer;
@@ -117,9 +148,10 @@ export function TransitMap({
 
     return () => {
       clearTimeout(initTimer);
+      resizeObserver?.disconnect();
       map.remove();
       mapRef.current = null;
-      vehicleMarkersRef.current.clear();
+      vehicleMarkers.clear();
     };
   }, []);
 
@@ -211,7 +243,7 @@ export function TransitMap({
       ).addTo(contextLayer);
     }
 
-    if (map.getZoom() >= 14) {
+    if (currentZoom >= 14) {
       for (const stop of visibleStops.slice(0, 120)) {
         const dot = L.circleMarker([stop.lat, stop.lng], {
           radius: 4.5,
@@ -223,7 +255,7 @@ export function TransitMap({
         dot.bindTooltip(stop.name, { direction: 'top', offset: [0, -5] });
       }
     }
-  }, [allLines, visibleStops, selectedLine, activeTrip, center.lat, center.lng]);
+  }, [allLines, visibleStops, selectedLine, activeTrip, center.lat, center.lng, currentZoom]);
 
   // Draw selected line or active trip polyline & stops
   useEffect(() => {
@@ -362,10 +394,12 @@ export function TransitMap({
       if (existing) {
         existing.setLatLng([v.lat, v.lng]);
       } else {
-        const textColor = getContrastTextColor(v.color);
+        const safeColor = safeHexColor(v.color);
+        const textColor = getContrastTextColor(safeColor);
+        const safeName = escapeHtml(v.shortName);
         const icon = L.divIcon({
           className: 'live-vehicle-marker',
-          html: `<div class="live-vehicle-pill" style="background:${v.color};color:${textColor}"><span>${v.shortName}</span></div>`,
+          html: `<div class="live-vehicle-pill" style="background:${safeColor};color:${textColor}"><span>${safeName}</span></div>`,
           iconSize: [38, 22],
           iconAnchor: [19, 11]
         });

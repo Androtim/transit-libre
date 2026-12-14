@@ -72,8 +72,8 @@ export function getUpcomingDepartures(
     if (cursorMin >= nowMinOfDay - 0.3) {
       const slotKey = `${line.id}-${directionIndex}-${slot}`;
       const r = seededUnit(slotKey);
-      const isRealTime = departures.length < 3;
-      const delayMin = isRealTime ? (r < 0.2 ? -1 : r > 0.72 ? 1 : r > 0.9 ? 2 : 0) : 0;
+      const hasJitter = departures.length < 3;
+      const delayMin = hasJitter ? (r > 0.9 ? 2 : r > 0.72 ? 1 : r < 0.2 ? -1 : 0) : 0;
 
       const scheduledTime = new Date(baseMidnight.getTime() + cursorMin * 60000);
       const estimatedTime = new Date(scheduledTime.getTime() + delayMin * 60000);
@@ -88,7 +88,8 @@ export function getUpcomingDepartures(
         minutesAway,
         scheduledTime,
         estimatedTime,
-        isRealTime,
+        isRealTime: false,
+        source: 'estimated',
         delayMin,
         occupancy
       });

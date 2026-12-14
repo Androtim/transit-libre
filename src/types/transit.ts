@@ -58,8 +58,16 @@ export interface Departure {
   scheduledTime: Date;
   estimatedTime: Date;
   isRealTime: boolean;
+  source: 'realtime' | 'estimated';
   delayMin: number;
   occupancy: 'low' | 'medium' | 'high';
+}
+
+export interface OpenDataFeedInfo {
+  datasetTitle: string;
+  publisher: string;
+  hasRealtime: boolean;
+  pageUrl: string;
 }
 
 export interface LiveVehicle {

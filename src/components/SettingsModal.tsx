@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Briefcase,
   Check,
   Crosshair,
+  Database,
+  ExternalLink,
   Home,
   MapPin,
   RefreshCw,
@@ -11,19 +13,22 @@ import {
 } from 'lucide-react';
 import { PRESET_CITIES } from '../data/presets';
 import { geocodeSearch } from '../services/osmService';
+import { discoverFrenchOpenDataFeeds, getScheduleProvider } from '../services/scheduleProvider';
 import {
   AccentTheme,
-  AppIconId,
   GeocodeResult,
   LatLng,
+  OpenDataFeedInfo,
   ThemeMode,
   TransitLine,
   UserSettings
 } from '../types/transit';
+import { APP_ICON_CONFIGS } from '../utils/appIcon';
 
 interface SettingsModalProps {
   settings: UserSettings;
   currentCenter: LatLng;
+  activeCityName: string;
   lines: TransitLine[];
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
   onSelectPresetCity: (cityId: string) => void;
@@ -40,18 +45,10 @@ const ACCENT_OPTIONS: Array<{ id: AccentTheme; label: string; color: string }> =
   { id: 'midnight-teal', label: 'Turquoise', color: '#14B8A6' }
 ];
 
-const APP_ICONS: Array<{ id: AppIconId; label: string; bg: string; fg: string }> = [
-  { id: 'classic', label: 'Classique', bg: '#44B65B', fg: '#FFFFFF' },
-  { id: 'dark', label: 'Sombre', bg: '#111827', fg: '#44B65B' },
-  { id: 'neon', label: 'Néon', bg: '#0EA5E9', fg: '#FFFFFF' },
-  { id: 'retro', label: 'Rétro', bg: '#F59E0B', fg: '#111827' },
-  { id: 'pride', label: 'Prisme', bg: 'linear-gradient(135deg,#ec4899,#8b5cf6,#06b6d4)', fg: '#FFFFFF' },
-  { id: 'minimal', label: 'Épuré', bg: '#E5E7EB', fg: '#111827' }
-];
-
 export function SettingsModal({
   settings,
   currentCenter,
+  activeCityName,
   lines,
   onUpdateSettings,
   onSelectPresetCity,
@@ -62,15 +59,40 @@ export function SettingsModal({
   const [editingPlace, setEditingPlace] = useState<'home' | 'work' | null>(null);
   const [placeQuery, setPlaceQuery] = useState('');
   const [placeResults, setPlaceResults] = useState<GeocodeResult[]>([]);
+  const [openDataFeeds, setOpenDataFeeds] = useState<OpenDataFeedInfo[]>([]);
 
-  const handlePlaceSearch = (val: string) => {
-    setPlaceQuery(val);
-    if (val.trim().length < 2) {
-      setPlaceResults([]);
+  const provider = getScheduleProvider();
+
+  useEffect(() => {
+    if (!editingPlace || placeQuery.trim().length < 2) {
       return;
     }
-    geocodeSearch(val, currentCenter, lines).then(setPlaceResults);
-  };
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      geocodeSearch(placeQuery, currentCenter, lines).then((results) => {
+        if (!cancelled) setPlaceResults(results);
+      });
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [editingPlace, placeQuery, currentCenter, lines]);
+
+  const displayedPlaceResults =
+    editingPlace && placeQuery.trim().length >= 2 ? placeResults : [];
+
+  useEffect(() => {
+    let cancelled = false;
+    discoverFrenchOpenDataFeeds(activeCityName).then((feeds) => {
+      if (!cancelled) setOpenDataFeeds(feeds);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCityName]);
 
   return (
     <div className="modal-sheet" role="dialog" aria-label="Paramètres">
@@ -133,6 +155,7 @@ export function SettingsModal({
                     key={opt.id}
                     type="button"
                     title={opt.label}
+                    aria-label={opt.label}
                     onClick={() => onUpdateSettings({ accentTheme: opt.id })}
                     style={{
                       width: 34,
@@ -157,7 +180,7 @@ export function SettingsModal({
           <div className="settings-row" style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
             <span style={{ fontSize: 14, fontWeight: 700 }}>Icône de l’application</span>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              {APP_ICONS.map((icon) => {
+              {APP_ICON_CONFIGS.map((icon) => {
                 const active = settings.appIcon === icon.id;
                 return (
                   <button
@@ -181,7 +204,7 @@ export function SettingsModal({
                         width: 44,
                         height: 44,
                         borderRadius: 12,
-                        background: icon.bg,
+                        background: icon.bgCss,
                         color: icon.fg,
                         display: 'flex',
                         alignItems: 'center',
@@ -198,14 +221,25 @@ export function SettingsModal({
                 );
               })}
             </div>
+            <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              L’icône s’applique immédiatement sur le Web / PWA (sur Android natif, l’icône est fixée à la compilation).
+            </span>
           </div>
         </div>
 
         <div className="settings-group-title">Ville &amp; Données en direct</div>
         <div className="settings-group">
-          <div
+          <button
+            type="button"
             className="settings-row"
-            style={{ cursor: 'pointer' }}
+            style={{
+              width: '100%',
+              border: 'none',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              textAlign: 'left'
+            }}
             onClick={() => {
               onUseGps();
               onClose();
@@ -215,7 +249,7 @@ export function SettingsModal({
               <Crosshair size={16} style={{ color: 'var(--accent)' }} />
               Utiliser ma position GPS
             </span>
-          </div>
+          </button>
 
           <div className="settings-row" style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
             <span style={{ fontSize: 14, fontWeight: 700 }}>Villes prêtes hors-ligne</span>
@@ -236,15 +270,64 @@ export function SettingsModal({
             </div>
           </div>
 
-          <div
+          <button
+            type="button"
             className="settings-row"
-            style={{ cursor: 'pointer' }}
+            style={{
+              width: '100%',
+              border: 'none',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              textAlign: 'left'
+            }}
             onClick={onRefreshOsm}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 14, fontWeight: 700 }}>
               <RefreshCw size={16} style={{ color: 'var(--accent)' }} />
               Actualiser les arrêts OpenStreetMap
             </span>
+          </button>
+        </div>
+
+        <div className="settings-group-title">Flux Open-Data (transport.data.gouv.fr)</div>
+        <div className="settings-group">
+          <div className="settings-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700 }}>
+              <Database size={14} style={{ color: 'var(--accent)' }} />
+              Mode actuel : {provider.label}
+            </span>
+            {openDataFeeds.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%' }}>
+                {openDataFeeds.map((feed) => (
+                  <a
+                    key={feed.pageUrl}
+                    href={feed.pageUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      fontSize: 12,
+                      color: 'var(--accent-dark)',
+                      textDecoration: 'none',
+                      fontWeight: 600
+                    }}
+                  >
+                    <span>
+                      {feed.datasetTitle} ({feed.hasRealtime ? 'GTFS-RT / Temps réel' : 'GTFS'})
+                    </span>
+                    <ExternalLink size={12} style={{ flexShrink: 0 }} />
+                  </a>
+                ))}
+              </div>
+            ) : (
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Tracé et arrêts issus d’OpenStreetMap ; horaires estimés hors-ligne.
+              </span>
+            )}
           </div>
         </div>
 
@@ -304,9 +387,17 @@ export function SettingsModal({
 
         <div className="settings-group-title">Lieux enregistrés</div>
         <div className="settings-group">
-          <div
+          <button
+            type="button"
             className="settings-row"
-            style={{ cursor: 'pointer' }}
+            style={{
+              width: '100%',
+              border: 'none',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              textAlign: 'left'
+            }}
             onClick={() => {
               setEditingPlace('home');
               setPlaceQuery('');
@@ -322,11 +413,19 @@ export function SettingsModal({
                 </div>
               </div>
             </div>
-          </div>
+          </button>
 
-          <div
+          <button
+            type="button"
             className="settings-row"
-            style={{ cursor: 'pointer' }}
+            style={{
+              width: '100%',
+              border: 'none',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              textAlign: 'left'
+            }}
             onClick={() => {
               setEditingPlace('work');
               setPlaceQuery('');
@@ -342,7 +441,7 @@ export function SettingsModal({
                 </div>
               </div>
             </div>
-          </div>
+          </button>
         </div>
 
         {editingPlace && (
@@ -355,14 +454,22 @@ export function SettingsModal({
               className="planner-input"
               placeholder="Rechercher une adresse ou un arrêt..."
               value={placeQuery}
-              onChange={(e) => handlePlaceSearch(e.target.value)}
+              onChange={(e) => setPlaceQuery(e.target.value)}
               autoFocus
             />
-            {placeResults.map((res) => (
-              <div
+            {displayedPlaceResults.map((res) => (
+              <button
+                type="button"
                 key={res.id}
                 className="settings-row"
-                style={{ cursor: 'pointer' }}
+                style={{
+                  width: '100%',
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  textAlign: 'left'
+                }}
                 onClick={() => {
                   onUpdateSettings({
                     [editingPlace]: {
@@ -380,7 +487,7 @@ export function SettingsModal({
                   <MapPin size={14} style={{ color: 'var(--accent)' }} />
                   <strong>{res.name}</strong> — {res.subtitle}
                 </span>
-              </div>
+              </button>
             ))}
           </div>
         )}
