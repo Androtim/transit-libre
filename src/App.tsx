@@ -1,0 +1,499 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Crosshair, Maximize2, Minimize2, Settings } from 'lucide-react';
+import { BottomSheet, LineFilter, SheetSnap } from './components/BottomSheet';
+import { GoNavigationOverlay } from './components/GoNavigationOverlay';
+import { LineDetailSheet } from './components/LineDetailSheet';
+import { SettingsModal } from './components/SettingsModal';
+import { TransitMap } from './components/TransitMap';
+import { TripPlannerModal } from './components/TripPlannerModal';
+import { PRESET_CITIES } from './data/presets';
+import { fetchOsmTransitLines } from './services/osmService';
+import { getLiveVehicles, getUpcomingDepartures } from './services/scheduleEngine';
+import {
+  LatLng,
+  TransitLine,
+  TripItinerary,
+  UserSettings
+} from './types/transit';
+import { findNearestStop, haversineDistance } from './utils/geo';
+
+const SETTINGS_STORAGE_KEY = 'transit_libre_settings_v1';
+
+const DEFAULT_SETTINGS: UserSettings = {
+  themeMode: 'light',
+  accentTheme: 'transit-green',
+  appIcon: 'classic',
+  walkSpeedMpm: 80,
+  searchRadiusMeters: 1000,
+  showVehicleMarkers: true,
+  home: null,
+  work: null,
+  favoriteLineIds: ['paris-bus-38', 'paris-metro-1']
+};
+
+function loadSettings(): UserSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export function App() {
+  const [settings, setSettings] = useState<UserSettings>(loadSettings);
+  const [isFullscreenDesktop, setIsFullscreenDesktop] = useState(false);
+
+  const [activeCityId, setActiveCityId] = useState<string>('paris');
+  const [mapCenter, setMapCenter] = useState<LatLng>(PRESET_CITIES[0].center);
+  const [userGps, setUserGps] = useState<LatLng | null>(null);
+  const [isExploringMovedMap, setIsExploringMovedMap] = useState(false);
+
+  const [lines, setLines] = useState<TransitLine[]>(PRESET_CITIES[0].lines);
+  const [sourceLabel, setSourceLabel] = useState<string>('Paris • RATP / IDFM');
+  const [isLoadingOsm, setIsLoadingOsm] = useState(false);
+
+  const [sheetSnap, setSheetSnap] = useState<SheetSnap>('half');
+  const [lineFilter, setLineFilter] = useState<LineFilter>('all');
+  const [directionMap, setDirectionMap] = useState<Record<string, 0 | 1>>({});
+
+  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+  const [selectedStopIndex, setSelectedStopIndex] = useState<number>(0);
+
+  const [isPlannerOpen, setIsPlannerOpen] = useState(false);
+  const [plannerInitialDest, setPlannerInitialDest] = useState<{
+    name: string;
+    coords: LatLng;
+  } | null>(null);
+  const [previewTrip, setPreviewTrip] = useState<TripItinerary | null>(null);
+  const [activeGoTrip, setActiveGoTrip] = useState<TripItinerary | null>(null);
+
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+
+  const [now, setNow] = useState<Date>(() => new Date());
+  const [vehicleTick, setVehicleTick] = useState<Date>(() => new Date());
+
+  // Save settings to localStorage and sync document theme attributes
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // Ignore storage errors
+    }
+    document.documentElement.setAttribute('data-theme', settings.themeMode);
+    document.documentElement.setAttribute('data-accent', settings.accentTheme);
+  }, [settings]);
+
+  // 1s vehicle tick & 15s departure countdown tick
+  useEffect(() => {
+    const vehTimer = setInterval(() => setVehicleTick(new Date()), 1000);
+    const depTimer = setInterval(() => setNow(new Date()), 15000);
+    return () => {
+      clearInterval(vehTimer);
+      clearInterval(depTimer);
+    };
+  }, []);
+
+  const loadHybridLines = useCallback(
+    async (center: LatLng, fallbackCityId?: string) => {
+      setIsLoadingOsm(true);
+      try {
+        const { lines: osmLines, stopCount } = await fetchOsmTransitLines(
+          center,
+          settings.searchRadiusMeters
+        );
+
+        const nearestPreset = PRESET_CITIES.reduce((best, city) => {
+          const d = haversineDistance(center, city.center);
+          return d < best.dist ? { city, dist: d } : best;
+        }, { city: PRESET_CITIES[0], dist: Infinity });
+
+        if (osmLines.length >= 3) {
+          setLines(osmLines);
+          setSourceLabel(`OpenStreetMap (${osmLines.length} lignes, ${stopCount} arrêts)`);
+        } else if (nearestPreset.dist <= 18000) {
+          setLines(nearestPreset.city.lines);
+          setActiveCityId(nearestPreset.city.id);
+          setSourceLabel(`${nearestPreset.city.name} • ${nearestPreset.city.network}`);
+        } else if (osmLines.length > 0) {
+          setLines(osmLines);
+          setSourceLabel(`OpenStreetMap (${osmLines.length} lignes locales)`);
+        } else if (fallbackCityId) {
+          const preset = PRESET_CITIES.find((c) => c.id === fallbackCityId) ?? PRESET_CITIES[0];
+          setLines(preset.lines);
+          setSourceLabel(`${preset.name} • ${preset.network}`);
+        }
+      } finally {
+        setIsLoadingOsm(false);
+      }
+    },
+    [settings.searchRadiusMeters]
+  );
+
+  // Initial geolocation attempt + background OSM load
+  useEffect(() => {
+    if ('geolocation' in navigator) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+          setUserGps(coords);
+          setMapCenter(coords);
+          setIsExploringMovedMap(false);
+          loadHybridLines(coords);
+        },
+        () => {
+          loadHybridLines(PRESET_CITIES[0].center, 'paris');
+        },
+        { enableHighAccuracy: false, timeout: 4500, maximumAge: 60000 }
+      );
+    } else {
+      loadHybridLines(PRESET_CITIES[0].center, 'paris');
+    }
+  }, []);
+
+  const handleUseGps = () => {
+    if (!('geolocation' in navigator)) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setUserGps(coords);
+        setMapCenter(coords);
+        setIsExploringMovedMap(false);
+        loadHybridLines(coords);
+      },
+      () => {
+        // Keep current city if user denies GPS
+      },
+      { enableHighAccuracy: true, timeout: 6000 }
+    );
+  };
+
+  const handleSelectPresetCity = (cityId: string) => {
+    const city = PRESET_CITIES.find((c) => c.id === cityId);
+    if (!city) return;
+    setActiveCityId(city.id);
+    setMapCenter(city.center);
+    setIsExploringMovedMap(false);
+    setSelectedLineId(null);
+    setLines(city.lines);
+    setSourceLabel(`${city.name} • ${city.network}`);
+    loadHybridLines(city.center, city.id);
+  };
+
+  const handleMapCenterChanged = useCallback(
+    (newCenter: LatLng) => {
+      setMapCenter(newCenter);
+      if (userGps && haversineDistance(userGps, newCenter) > 180) {
+        setIsExploringMovedMap(true);
+      } else if (!userGps) {
+        const activePreset = PRESET_CITIES.find((c) => c.id === activeCityId);
+        if (activePreset && haversineDistance(activePreset.center, newCenter) > 350) {
+          setIsExploringMovedMap(true);
+        }
+      }
+    },
+    [userGps, activeCityId]
+  );
+
+  const handleSwapDirection = (lineId: string) => {
+    setDirectionMap((prev) => ({
+      ...prev,
+      [lineId]: prev[lineId] === 1 ? 0 : 1
+    }));
+  };
+
+  const handleToggleFavorite = (lineId: string) => {
+    setSettings((prev) => {
+      const exists = prev.favoriteLineIds.includes(lineId);
+      return {
+        ...prev,
+        favoriteLineIds: exists
+          ? prev.favoriteLineIds.filter((id) => id !== lineId)
+          : [...prev.favoriteLineIds, lineId]
+      };
+    });
+  };
+
+  const nearbyItems = useMemo(() => {
+    const computed = lines
+      .map((line) => {
+        const dirIdx = directionMap[line.id] ?? 0;
+        const dir = line.directions[dirIdx];
+        const nearest = findNearestStop(dir.stops, mapCenter);
+        if (!nearest) return null;
+
+        const departures = getUpcomingDepartures(line, dirIdx, nearest.index, now, 4);
+        const isFavorite = settings.favoriteLineIds.includes(line.id);
+
+        return {
+          line,
+          directionIndex: dirIdx,
+          nearestStopIndex: nearest.index,
+          nearestStopName: nearest.stop.name,
+          walkDistanceMeters: nearest.distanceMeters,
+          departures,
+          isFavorite
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    const filtered = computed.filter((item) => {
+      if (lineFilter === 'favorites') return item.isFavorite;
+      if (lineFilter === 'bus') return item.line.mode === 'bus';
+      if (lineFilter === 'rail') {
+        return item.line.mode === 'metro' || item.line.mode === 'tram' || item.line.mode === 'rail';
+      }
+      return true;
+    });
+
+    return filtered.sort((a, b) => {
+      if (a.isFavorite !== b.isFavorite) return a.isFavorite ? -1 : 1;
+      return a.walkDistanceMeters - b.walkDistanceMeters;
+    });
+  }, [lines, directionMap, mapCenter, now, settings.favoriteLineIds, lineFilter]);
+
+  const selectedLine = useMemo(
+    () => lines.find((l) => l.id === selectedLineId) ?? null,
+    [lines, selectedLineId]
+  );
+
+  const selectedDirection: 0 | 1 = selectedLine
+    ? directionMap[selectedLine.id] ?? 0
+    : 0;
+
+  const liveVehicles = useMemo(
+    () => getLiveVehicles(lines, vehicleTick),
+    [lines, vehicleTick]
+  );
+
+  const handleOpenLineDetail = (line: TransitLine) => {
+    const dirIdx = directionMap[line.id] ?? 0;
+    const nearest = findNearestStop(line.directions[dirIdx].stops, mapCenter);
+    setSelectedStopIndex(nearest?.index ?? 0);
+    setSelectedLineId(line.id);
+  };
+
+  const handleStartGoFromLine = () => {
+    if (!selectedLine) return;
+    const dir = selectedLine.directions[selectedDirection];
+    const stop = dir.stops[selectedStopIndex] ?? dir.stops[0];
+    const endStop = dir.stops[dir.stops.length - 1];
+    const deps = getUpcomingDepartures(selectedLine, selectedDirection, selectedStopIndex, now, 1);
+    const depTime = deps[0]?.estimatedTime ?? now;
+    const stopsRemaining = Math.max(1, dir.stops.length - 1 - selectedStopIndex);
+    const rideMin = Math.max(3, Math.round(stopsRemaining * 1.8));
+    const arrTime = new Date(depTime.getTime() + rideMin * 60000);
+    const walkDist = Math.round(haversineDistance(mapCenter, stop));
+    const walkMin = Math.max(1, Math.round(walkDist / settings.walkSpeedMpm));
+
+    const trip: TripItinerary = {
+      id: `go-line-${selectedLine.id}`,
+      totalDurationMin: walkMin + rideMin,
+      walkDistanceMeters: walkDist,
+      departureTime: now,
+      arrivalTime: arrTime,
+      co2SavedGrams: Math.round(stopsRemaining * 95),
+      legs: [
+        {
+          type: 'walk',
+          durationMin: walkMin,
+          distanceMeters: walkDist,
+          fromName: 'Ma position',
+          toName: stop.name,
+          polyline: [mapCenter, { lat: stop.lat, lng: stop.lng }]
+        },
+        {
+          type: 'transit',
+          durationMin: rideMin,
+          distanceMeters: Math.round(haversineDistance(stop, endStop)),
+          fromName: stop.name,
+          toName: endStop.name,
+          polyline: dir.stops.slice(selectedStopIndex).map((s) => ({ lat: s.lat, lng: s.lng })),
+          line: selectedLine,
+          directionIndex: selectedDirection,
+          stopsCount: stopsRemaining,
+          departureTime: depTime,
+          arrivalTime: arrTime
+        }
+      ]
+    };
+
+    setSelectedLineId(null);
+    setActiveGoTrip(trip);
+  };
+
+  const handleQuickPlace = (kind: 'home' | 'work') => {
+    const place = kind === 'home' ? settings.home : settings.work;
+    if (place) {
+      setPlannerInitialDest({ name: place.label, coords: { lat: place.lat, lng: place.lng } });
+      setIsPlannerOpen(true);
+    } else {
+      setIsSettingsOpen(true);
+    }
+  };
+
+  const activePreset = PRESET_CITIES.find((c) => c.id === activeCityId);
+
+  return (
+    <div className={`app-outer ${isFullscreenDesktop ? 'is-fullscreen' : ''}`}>
+      <button
+        type="button"
+        className="desktop-mode-toggle"
+        onClick={() => setIsFullscreenDesktop((v) => !v)}
+      >
+        {isFullscreenDesktop ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+        {isFullscreenDesktop ? 'Format mobile' : 'Plein écran'}
+      </button>
+
+      <main className="phone-frame">
+        <TransitMap
+          center={mapCenter}
+          userGps={userGps}
+          isExploringMovedMap={isExploringMovedMap}
+          themeMode={settings.themeMode}
+          selectedLine={selectedLine}
+          selectedDirection={selectedDirection}
+          selectedStopIndex={selectedStopIndex}
+          activeTrip={activeGoTrip ?? previewTrip}
+          liveVehicles={liveVehicles}
+          showVehicleMarkers={settings.showVehicleMarkers}
+          onMapCenterChanged={handleMapCenterChanged}
+          onSelectStop={setSelectedStopIndex}
+        />
+
+        {!activeGoTrip && (
+          <div className="map-top-bar">
+            <button
+              type="button"
+              className="city-pill-btn"
+              onClick={() => setIsSettingsOpen(true)}
+            >
+              <span className="city-pill-dot" />
+              <span>{activePreset?.name ?? 'Autour de moi'}</span>
+            </button>
+
+            <button
+              type="button"
+              className="map-circle-btn"
+              onClick={() => setIsSettingsOpen(true)}
+              aria-label="Paramètres"
+            >
+              <Settings size={20} />
+            </button>
+          </div>
+        )}
+
+        {isExploringMovedMap && !selectedLine && !activeGoTrip && (
+          <button
+            type="button"
+            className="recenter-btn"
+            style={{
+              bottom:
+                sheetSnap === 'collapsed'
+                  ? '30%'
+                  : sheetSnap === 'half'
+                  ? '60%'
+                  : '90%'
+            }}
+            onClick={() => {
+              const target = userGps ?? activePreset?.center ?? PRESET_CITIES[0].center;
+              setMapCenter(target);
+              setIsExploringMovedMap(false);
+              loadHybridLines(target, activeCityId);
+            }}
+          >
+            <Crosshair size={14} />
+            Recentrer
+          </button>
+        )}
+
+        {!selectedLine && !activeGoTrip && (
+          <BottomSheet
+            snap={sheetSnap}
+            onSnapChange={setSheetSnap}
+            filter={lineFilter}
+            onFilterChange={setLineFilter}
+            items={nearbyItems}
+            sourceLabel={sourceLabel}
+            isLoadingOsm={isLoadingOsm}
+            onRefreshOsm={() => loadHybridLines(mapCenter, activeCityId)}
+            walkSpeedMpm={settings.walkSpeedMpm}
+            home={settings.home}
+            work={settings.work}
+            onOpenPlanner={() => {
+              setPlannerInitialDest(null);
+              setIsPlannerOpen(true);
+            }}
+            onQuickPlace={handleQuickPlace}
+            onSelectLine={handleOpenLineDetail}
+            onSwapDirection={handleSwapDirection}
+            onToggleFavorite={handleToggleFavorite}
+          />
+        )}
+
+        {selectedLine && !activeGoTrip && (
+          <LineDetailSheet
+            line={selectedLine}
+            directionIndex={selectedDirection}
+            selectedStopIndex={selectedStopIndex}
+            now={now}
+            isFavorite={settings.favoriteLineIds.includes(selectedLine.id)}
+            liveVehicles={liveVehicles}
+            onClose={() => setSelectedLineId(null)}
+            onSwapDirection={() => handleSwapDirection(selectedLine.id)}
+            onSelectStop={setSelectedStopIndex}
+            onToggleFavorite={() => handleToggleFavorite(selectedLine.id)}
+            onStartGo={handleStartGoFromLine}
+          />
+        )}
+
+        {activeGoTrip && (
+          <GoNavigationOverlay
+            trip={activeGoTrip}
+            onStopGo={() => {
+              setActiveGoTrip(null);
+              setPreviewTrip(null);
+            }}
+          />
+        )}
+
+        {isPlannerOpen && (
+          <TripPlannerModal
+            currentCenter={mapCenter}
+            lines={lines}
+            settings={settings}
+            initialDestination={plannerInitialDest}
+            onClose={() => {
+              setIsPlannerOpen(false);
+              setPreviewTrip(null);
+            }}
+            onPreviewTrip={setPreviewTrip}
+            onStartGo={(trip) => {
+              setIsPlannerOpen(false);
+              setPreviewTrip(null);
+              setActiveGoTrip(trip);
+            }}
+          />
+        )}
+
+        {isSettingsOpen && (
+          <SettingsModal
+            settings={settings}
+            currentCenter={mapCenter}
+            lines={lines}
+            onUpdateSettings={(patch) =>
+              setSettings((prev) => ({ ...prev, ...patch }))
+            }
+            onSelectPresetCity={handleSelectPresetCity}
+            onUseGps={handleUseGps}
+            onRefreshOsm={() => loadHybridLines(mapCenter, activeCityId)}
+            onClose={() => setIsSettingsOpen(false)}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;
