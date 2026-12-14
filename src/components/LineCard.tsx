@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { AlertTriangle, ArrowLeftRight, Clock, Star } from 'lucide-react';
 import { Departure, TransitLine } from '../types/transit';
 import { formatWalkTime, getContrastTextColor } from '../utils/geo';
@@ -16,7 +17,7 @@ interface LineCardProps {
   onToggleFavorite: () => void;
 }
 
-export function LineCard({
+export const LineCard = memo(function LineCard({
   line,
   directionIndex,
   nearestStopName,
@@ -122,4 +123,4 @@ export function LineCard({
       </div>
     </article>
   );
-}
+});
