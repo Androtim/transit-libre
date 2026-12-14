@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Bell, BellOff, ChevronRight, Flag, Navigation, X } from 'lucide-react';
 import { TripItinerary } from '../types/transit';
 import { formatClockTime, formatDistance } from '../utils/geo';
@@ -12,7 +12,13 @@ export function GoNavigationOverlay({ trip, onStopGo }: GoNavigationOverlayProps
   const [legIndex, setLegIndex] = useState(0);
   const [alertsEnabled, setAlertsEnabled] = useState(true);
 
-  const safeIndex = Math.min(legIndex, Math.max(0, trip.legs.length - 1));
+  useEffect(() => {
+    setLegIndex(0);
+  }, [trip.id]);
+
+  if (trip.legs.length === 0) return null;
+
+  const safeIndex = Math.min(legIndex, trip.legs.length - 1);
   const currentLeg = trip.legs[safeIndex];
   const isLastLeg = safeIndex >= trip.legs.length - 1;
 

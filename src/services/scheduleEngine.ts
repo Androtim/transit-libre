@@ -73,7 +73,7 @@ export function getUpcomingDepartures(
       const slotKey = `${line.id}-${directionIndex}-${slot}`;
       const r = seededUnit(slotKey);
       const isRealTime = departures.length < 3;
-      const delayMin = isRealTime ? (r < 0.2 ? -1 : r > 0.72 ? 1 : r > 0.9 ? 2 : 0) : 0;
+      const delayMin = isRealTime ? (r < 0.2 ? -1 : r > 0.9 ? 2 : r > 0.72 ? 1 : 0) : 0;
 
       const scheduledTime = new Date(baseMidnight.getTime() + cursorMin * 60000);
       const estimatedTime = new Date(scheduledTime.getTime() + delayMin * 60000);

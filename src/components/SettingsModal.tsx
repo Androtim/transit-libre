@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Briefcase,
   Check,
@@ -63,14 +63,24 @@ export function SettingsModal({
   const [placeQuery, setPlaceQuery] = useState('');
   const [placeResults, setPlaceResults] = useState<GeocodeResult[]>([]);
 
-  const handlePlaceSearch = (val: string) => {
-    setPlaceQuery(val);
-    if (val.trim().length < 2) {
+  useEffect(() => {
+    if (!editingPlace || placeQuery.trim().length < 2) {
       setPlaceResults([]);
       return;
     }
-    geocodeSearch(val, currentCenter, lines).then(setPlaceResults);
-  };
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      geocodeSearch(placeQuery, currentCenter, lines).then((results) => {
+        if (!cancelled) setPlaceResults(results);
+      });
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [editingPlace, placeQuery, currentCenter, lines]);
 
   return (
     <div className="modal-sheet" role="dialog" aria-label="Paramètres">
@@ -355,7 +365,7 @@ export function SettingsModal({
               className="planner-input"
               placeholder="Rechercher une adresse ou un arrêt..."
               value={placeQuery}
-              onChange={(e) => handlePlaceSearch(e.target.value)}
+              onChange={(e) => setPlaceQuery(e.target.value)}
               autoFocus
             />
             {placeResults.map((res) => (

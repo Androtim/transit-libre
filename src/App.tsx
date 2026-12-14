@@ -82,6 +82,17 @@ export function App() {
 
   const viewportDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportAbortRef = useRef<AbortController | null>(null);
+  const hybridAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (viewportDebounceRef.current) {
+        clearTimeout(viewportDebounceRef.current);
+      }
+      viewportAbortRef.current?.abort();
+      hybridAbortRef.current?.abort();
+    };
+  }, []);
 
   // Save settings to localStorage and sync document theme attributes
   useEffect(() => {
@@ -150,15 +161,29 @@ export function App() {
 
   const loadHybridLines = useCallback(
     async (center: LatLng, fallbackCityId?: string) => {
+      if (viewportDebounceRef.current) {
+        clearTimeout(viewportDebounceRef.current);
+        viewportDebounceRef.current = null;
+      }
+      viewportAbortRef.current?.abort();
+      hybridAbortRef.current?.abort();
+
+      const controller = new AbortController();
+      hybridAbortRef.current = controller;
+
       setIsLoadingOsm(true);
       try {
         const { lines: osmLines, stops: osmStops } = await fetchOsmTransitLines(
           center,
-          settings.searchRadiusMeters
+          settings.searchRadiusMeters,
+          controller.signal
         );
+        if (controller.signal.aborted) return;
         applyOsmResultOrFallback(osmLines, osmStops, center, fallbackCityId);
       } finally {
-        setIsLoadingOsm(false);
+        if (!controller.signal.aborted) {
+          setIsLoadingOsm(false);
+        }
       }
     },
     [settings.searchRadiusMeters, applyOsmResultOrFallback]
@@ -237,6 +262,7 @@ export function App() {
       if (zoom < 12) return;
 
       viewportDebounceRef.current = setTimeout(async () => {
+        hybridAbortRef.current?.abort();
         viewportAbortRef.current?.abort();
         const controller = new AbortController();
         viewportAbortRef.current = controller;

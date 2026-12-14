@@ -68,13 +68,17 @@ export function TripPlannerModal({
       return;
     }
 
+    let cancelled = false;
     const timer = setTimeout(() => {
       geocodeSearch(q, currentCenter, lines).then((res) => {
-        setSuggestions(res);
+        if (!cancelled) setSuggestions(res);
       });
-    }, 220);
+    }, 260);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [originText, destText, activeField, destCoords, currentCenter, lines]);
 
   // Compute itineraries whenever origin & destination are set
@@ -487,6 +491,8 @@ export function TripPlannerModal({
             type="button"
             className="modal-close-btn"
             onClick={handleSwap}
+            disabled={!destCoords}
+            style={!destCoords ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
             title="Inverser départ et arrivée"
           >
             <ArrowUpDown size={16} />

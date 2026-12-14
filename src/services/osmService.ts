@@ -29,7 +29,49 @@ const VIBRANT_PALETTE = [
 ];
 
 const CACHE_TTL_MS = 20 * 60 * 1000;
+const LOCAL_CACHE_PREFIX = 'transit_osm_bbox_';
+const MAX_LOCAL_CACHE_ENTRIES = 15;
 const memoryCache = new Map<string, { timestamp: number; lines: TransitLine[]; stops: Stop[] }>();
+
+function pruneOsmLocalCache(): void {
+  try {
+    const entries: Array<{ key: string; timestamp: number }> = [];
+    const expiredKeys: string[] = [];
+    const now = Date.now();
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(LOCAL_CACHE_PREFIX)) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as { timestamp?: number };
+        const ts = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
+        if (now - ts >= CACHE_TTL_MS) {
+          expiredKeys.push(key);
+        } else {
+          entries.push({ key, timestamp: ts });
+        }
+      } catch {
+        expiredKeys.push(key);
+      }
+    }
+
+    for (const key of expiredKeys) {
+      localStorage.removeItem(key);
+    }
+
+    if (entries.length >= MAX_LOCAL_CACHE_ENTRIES) {
+      entries.sort((a, b) => a.timestamp - b.timestamp);
+      const toRemove = entries.slice(0, entries.length - MAX_LOCAL_CACHE_ENTRIES + 1);
+      for (const item of toRemove) {
+        localStorage.removeItem(item.key);
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 interface OverpassNode {
   type: 'node';
@@ -260,7 +302,7 @@ export async function fetchOsmTransitInBounds(
     return { lines: cached.lines, stops: cached.stops };
   }
 
-  const localKey = `transit_osm_bbox_${cacheKey}`;
+  const localKey = `${LOCAL_CACHE_PREFIX}${cacheKey}`;
   try {
     const rawLocal = localStorage.getItem(localKey);
     if (rawLocal) {
@@ -426,6 +468,7 @@ out body geom;
     const payload = { timestamp: Date.now(), ...result };
     memoryCache.set(cacheKey, payload);
     try {
+      pruneOsmLocalCache();
       localStorage.setItem(localKey, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
